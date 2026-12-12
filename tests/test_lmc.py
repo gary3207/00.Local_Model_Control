@@ -4,8 +4,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1]
@@ -20,6 +22,8 @@ class Classify(unittest.TestCase):
     def test_real_launch_lines(self):
         cases = {
             "qwen4": ["/x/bin/llama-server", "-m", "/x/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"],
+            "heretic-qwen4": ["/x/bin/llama-server", "-m", "/x/models/Qwen4-35B-A3B-Heretic-GGUF/Qwen4-35B-A3B-Heretic-Q4_K_M.gguf",
+                              "--port", "8082"],
             "llama-other": ["/x/llama-server", "-m", "/x/other.gguf"],
             "ltx": [".venv/bin/python", "ltx2_server.py"],
             "qwen-image": [PY, "/Users/garylee/.local/bin/mflux-generate-qwen", "--model", "qwen-image"],
@@ -51,23 +55,54 @@ CFG_T = {"cap_gib": 100, "min_free_gib": 10, "llm_slot": ["q"],
 
 
 class Admit(unittest.TestCase):
-    def test_slot_counted_even_when_llm_down(self):
-        self.assertIsNone(lmc.admit(CFG_T, "big", 1, [], 500))           # 30 + 60 <= 100
-        self.assertIn("> cap", lmc.admit(CFG_T, "big", 2, [("big", 1, True)], 500))  # 30 + 60 + 60
-        self.assertIsNone(lmc.admit(CFG_T, "small", 2, [("big", 1, True)], 500))     # 95
+    def test_reservations_count_only_while_running(self):
+        self.assertIsNone(lmc.admit(CFG_T, "big", 1, [], 500))                        # 60, stopped LLM holds nothing
+        self.assertIn("short 20 GiB", lmc.admit(CFG_T, "big", 2, [("big", 1, True)], 500))  # 60 + 60
+        self.assertIsNone(lmc.admit(CFG_T, "small", 2, [("big", 1, True)], 500))     # 65
+        self.assertIsNone(lmc.admit(CFG_T, "big", 2, [("q", 1, False)], 500))        # 30 + 60
+        self.assertIn("short 50 GiB", lmc.admit(CFG_T, "big", 3, [("q", 1, False), ("big", 2, True)], 500))  # 30+60+60
 
-    def test_llm_uses_its_slot_and_is_single(self):
-        self.assertIsNone(lmc.admit(CFG_T, "q", 9, [("big", 1, False), ("small", 2, True)], 500))
+    def test_llm_is_single_and_counted_when_it_starts(self):
+        self.assertIsNone(lmc.admit(CFG_T, "q", 9, [("big", 1, False), ("small", 2, True)], 500))  # 95
+        self.assertIn("short 5 GiB", lmc.admit(  # 60 + 5 + 5 + 5 + 30
+            CFG_T, "q", 9, [("big", 1, False), ("small", 2, True), ("small", 3, True), ("small", 4, True)], 500))
         self.assertIn("already running", lmc.admit(CFG_T, "q", 9, [("q", 3, False)], 500))
         self.assertIsNone(lmc.admit(CFG_T, "q", 3, [("q", 3, True)], 500))  # its own entry
 
     def test_available_memory(self):
-        self.assertIn("available", lmc.admit(CFG_T, "big", 1, [], 69))   # needs 60 + 10
+        self.assertIn("short 1 GiB", lmc.admit(CFG_T, "big", 1, [], 69))   # needs 60 + 10
         self.assertIsNone(lmc.admit(CFG_T, "big", 1, [], 70))
 
     def test_removed_profile_counts_as_largest(self):
-        self.assertIsNone(lmc.admit(CFG_T, "small", 2, [("gone", 1, True)], 500))     # 30 + 60 + 5
-        self.assertIn("> cap", lmc.admit(CFG_T, "big", 2, [("gone", 1, True)], 500))  # 30 + 60 + 60
+        self.assertIsNone(lmc.admit(CFG_T, "small", 2, [("gone", 1, True)], 500))     # 60 + 5
+        self.assertIn("> cap", lmc.admit(CFG_T, "big", 2, [("gone", 1, True)], 500))  # 60 + 60
+
+
+class Busy(unittest.TestCase):
+    def serve_slots(self, processing):
+        body = json.dumps([{"id": 0, "is_processing": processing}]).encode()
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return ["/x/llama-server", "-m", "m.gguf", "--port", str(srv.server_address[1])]
+
+    def test_llama_server_slots(self):
+        self.assertEqual(lmc.busy(self.serve_slots(True)), "generating")
+        self.assertIsNone(lmc.busy(self.serve_slots(False)))
+        self.assertIn("unknown", lmc.busy(["/x/llama-server", "-m", "m.gguf"]))  # no port: cannot check
+
+    def test_one_shot_job_is_busy(self):
+        self.assertIn("one-shot", lmc.busy([PY, "/Users/garylee/.local/bin/mflux-generate-qwen"]))
 
 
 class Ledger(unittest.TestCase):
@@ -136,10 +171,36 @@ class RealProcesses(unittest.TestCase):
         time.sleep(0.5)
         argv = lmc._argv(p.pid)
         self.assertEqual(lmc.classify(argv, CFG["profiles"]), "qwen-image", argv)
-        # an unledgered model process holds its reservation: 30 slot + 60 + 60 > 100
+        # an unledgered model process holds its reservation: 60 + 60 > 100; the refusal lists it as a candidate
         b = self.run_lmc("true")
         self.assertEqual(b.wait(timeout=10), lmc.DENIED)
-        self.assertIn("dummy(", b.stderr.read())
+        err = b.stderr.read()
+        self.assertIn("short 20 GiB", err)
+        self.assertIn(f"{p.pid} ", err.split("stop candidates")[1])
+
+    def lmc(self, *args):
+        return subprocess.run(["/usr/bin/python3", "-I", str(SRC / "lmc.py"), *args],
+                              env=self.env, capture_output=True, text=True, timeout=90)
+
+    def test_stop_refuses_busy_job_and_non_models_then_force_stops(self):
+        script = self.dir / "mflux-generate-qwen"
+        script.write_text("#!/usr/bin/python3\nimport time\ntime.sleep(30)\n")
+        script.chmod(0o755)
+        p = subprocess.Popen([str(script)])
+        self.procs.append(p)
+        other = subprocess.Popen(["sleep", "30"])
+        self.procs.append(other)
+        time.sleep(0.5)
+        r = self.lmc("stop", str(p.pid))
+        self.assertEqual(r.returncode, lmc.DENIED)
+        self.assertIn("one-shot", r.stderr)
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.lmc("stop", str(other.pid), "--force").returncode, 1)  # not a model: never killed
+        self.assertIsNone(other.poll())
+        r = self.lmc("stop", str(p.pid), "--force")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("released 60 GiB", r.stdout)
+        self.assertEqual(p.wait(timeout=5), -15)
 
     def test_exec_failure_exits_127(self):
         self.assertEqual(self.run_lmc("/nonexistent/x").wait(timeout=10), 127)

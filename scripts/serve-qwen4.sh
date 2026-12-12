@@ -16,8 +16,7 @@ case "$TARGET" in
      CTX="${CTX:-524288}"; NPRED="${NPRED:-393216}" ;;  # 입력 약 131k + 권장 출력 393k
 esac
 if lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null 2>&1; then echo "port 8081 already in use; refusing to start" >&2; exit 75; fi
-# 다른 포트에 수동으로 띄운 llama-server가 있으면 두 모델이 겹치므로 거부.
-if pgrep -f '^[^ ]*/llama-server ' >/dev/null 2>&1; then echo "another llama-server running; refusing to start" >&2; exit 75; fi
+# 다른 모델과의 공존 여부는 프로세스별 예약을 집계하는 lmc가 판단한다.
 exec /usr/bin/python3 -I "$LMC" run "$PROFILE" -- "$ROOT/bin/llama.cpp-b13146/build/bin/llama-server" -m "$MODEL" \
   --host 127.0.0.1 --port 8081 --jinja -np 1 -c "$CTX" -n "$NPRED" \
   --spec-type none -ngl 999 --no-webui "${EXTRA[@]}"

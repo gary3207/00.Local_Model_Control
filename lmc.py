@@ -5,9 +5,11 @@
   lmc status                             reservations, model processes, available memory
   lmc measure --pid PID [SECONDS]        peak memory of a running process tree (to set reserve_gib)
   lmc measure -- CMD...                  same, for a command it starts
+  lmc stop PID... [--force]              stop model processes the user chose; refuses busy ones without --force
 
-Admission: sum of reservations (ledger entries + running model processes not in the ledger, the LLM
-slot always counted) + new reservation <= cap_gib, and kernel-available memory >= reservation + min_free_gib.
+Admission: sum of reservations of running model processes (ledger entries + model processes not in the
+ledger) + new reservation <= cap_gib, and kernel-available memory >= reservation + min_free_gib. Only one
+llm_slot profile runs at a time. A refusal prints the shortfall and the running models (stop candidates).
 """
 import ctypes
 import fcntl
@@ -15,9 +17,11 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 GIB = 1 << 30
@@ -25,6 +29,7 @@ DENIED = 75
 HERE = Path(__file__).resolve().parent
 PROFILES = Path(os.environ.get("LMC_PROFILES") or HERE / "profiles.json")
 STATE = Path(os.environ.get("LMC_STATE_DIR") or "~/.hermes/local-ai").expanduser()
+LTX_PORT = 41954  # scripts/ltx-backend.sh
 
 _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 
@@ -152,29 +157,67 @@ def reserve(cfg, profile):
 
 
 def occupied(cfg, rows):
-    """GiB held: the LLM slot (always, the resident worker must be able to come back) + everything else."""
-    slot = cfg["llm_slot"]
-    return max(reserve(cfg, p) for p in slot) + sum(reserve(cfg, p) for p, _, _ in rows if p not in slot)
+    """GiB reserved by running model processes. A stopped LLM holds nothing: it is re-admitted when it starts."""
+    return sum(reserve(cfg, p) for p, _, _ in rows)
 
 
 def admit(cfg, name, pid, rows, avail):
-    """None if `name` may load now, else the reason."""
+    """None if `name` may load now, else the reason with the shortfall."""
+    rows = [r for r in rows if r[1] != pid]  # its own entry, if any
     slot = cfg["llm_slot"]
     if name in slot:
-        other = [r for r in rows if r[0] in slot and r[1] != pid]
+        other = [r for r in rows if r[0] in slot]
         if other:
             return f"LLM {other[0][0]} already running (pid {other[0][1]})"
-        add = 0  # already counted by occupied()
-    else:
-        add = reserve(cfg, name)
-    total = occupied(cfg, rows)
+    add, total = reserve(cfg, name), occupied(cfg, rows)
     if total + add > cfg["cap_gib"]:
-        using = ", ".join(f"{p}({pid})" for p, pid, _ in rows) or "none"
-        return f"reserved {total} + {name} {add} > cap {cfg['cap_gib']} GiB (running: {using}; LLM slot always held)"
-    need = reserve(cfg, name) + cfg["min_free_gib"]
+        return f"reserved {total} + {name} {add} > cap {cfg['cap_gib']} GiB, short {total + add - cfg['cap_gib']} GiB"
+    need = add + cfg["min_free_gib"]
     if avail < need:
-        return f"available {avail:.0f} GiB < {name} {reserve(cfg, name)} + min_free {cfg['min_free_gib']} GiB"
+        return (f"available {avail:.0f} GiB < {name} {add} + min_free {cfg['min_free_gib']} GiB,"
+                f" short {math.ceil(need - avail)} GiB")
     return None
+
+
+def _port(argv):
+    return argv[argv.index("--port") + 1] if "--port" in argv[:-1] else "-"
+
+
+def listing(cfg, rows, procs):
+    """One line per running model process (the stop candidates): pid, profile, port, reservation, footprint now."""
+    out = []
+    for prof, pid, ledgered in rows:
+        _, argv, ru = procs.get(pid, (None, [], None))
+        now = f"{ru.phys_footprint / GIB:.1f}" if ru else "-"
+        out.append(f"  {pid:<6} {prof:<14} :{_port(argv):<5} reserve {reserve(cfg, prof):>3} GiB (now {now})"
+                   + ("" if ledgered else " not-via-lmc"))
+    return out
+
+
+def _get(url, token=None):
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"} if token else {})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def busy(argv):
+    """Why this model process must not be stopped now, or None when it is idle."""
+    name = program(argv)[0]
+    try:
+        if name == "llama-server":
+            slots = _get(f"http://127.0.0.1:{_port(argv)}/slots")
+            return "generating" if any(s.get("is_processing") for s in slots) else None
+        if name == "ltx2_server.py":  # same checks as scripts/ltx-idle-stop.sh
+            token, base = (STATE / "ltx-token").read_text().strip(), f"http://127.0.0.1:{LTX_PORT}"
+            if _get(base + "/api/generation/progress", token)["status"] == "running":
+                return "generating"
+            for path in ("/api/models/download/active", "/api/loras/download/active"):
+                if _get(base + path, token).get("session_id"):
+                    return "downloading"
+            return None
+    except Exception as e:  # any failure (bad port, down, auth, odd JSON) means unknown: never stop on a guess
+        return f"state unknown ({type(e).__name__})"
+    return "one-shot job in progress"
 
 
 def load_ledger(path, procs, boot):
@@ -236,6 +279,10 @@ def cmd_run(name, cmd):
              f" held={occupied(cfg, rows)}GiB" + (f" reason={reason}" if reason else ""))
         if reason:
             print(f"lmc: refused {name}: {reason}", file=sys.stderr)
+            if rows:
+                print(f"lmc: stop candidates, the user picks; then /usr/bin/python3 -I {HERE / 'lmc.py'} stop PID...",
+                      file=sys.stderr)
+                print("\n".join(listing(cfg, rows, procs)), file=sys.stderr)
             return DENIED
         ledger.append({"pid": me, "start": procs[me][0], "profile": name})
         save_ledger(path, ledger, boot)
@@ -252,13 +299,47 @@ def cmd_status():
     ledger = load_ledger(STATE / "lmc-ledger.json", procs, boot_id())
     rows = held(cfg, ledger, procs)
     print(f"cap {cfg['cap_gib']} GiB, min_free {cfg['min_free_gib']} GiB, available {available_gib():.0f} GiB")
-    print(f"held {occupied(cfg, rows)} GiB (LLM slot {'/'.join(cfg['llm_slot'])} always counted)")
-    for prof, pid, ledgered in rows:
-        ru = procs[pid][2] if pid in procs else None
-        mem = f"rss {ru.resident_size / GIB:.1f} footprint {ru.phys_footprint / GIB:.1f} GiB" if ru else "-"
-        print(f"  {prof:<14} pid {pid:<7} reserve {reserve(cfg, prof):>4} GiB  {mem}"
-              f"{'' if ledgered else '  (not via lmc)'}")
+    print(f"held {occupied(cfg, rows)} GiB")
+    print("\n".join(listing(cfg, rows, procs)) or "  (no model running)")
     return 0
+
+
+def _alive(pid, start):
+    ru = _rusage(pid)  # a zombie has no argv: treat it as gone
+    return bool(ru) and ru.proc_start_abstime == start and _argv(pid) is not None
+
+
+def cmd_stop(args):
+    force = "--force" in args
+    pids = [int(a) for a in args if a != "--force"]
+    if not pids:
+        raise ValueError("usage: lmc stop PID... [--force]")
+    cfg, procs = load_cfg(), processes()
+    models = {pid: prof for prof, pid, _ in held(cfg, load_ledger(STATE / "lmc-ledger.json", procs, boot_id()), procs)}
+    rc = 0
+    for pid in pids:
+        prof = models.get(pid)
+        if not prof:
+            print(f"lmc: pid {pid} is not a running model process", file=sys.stderr)
+            rc = rc or 1
+            continue
+        start, argv, _ = procs[pid]
+        why = None if force else busy(argv)
+        if why:
+            print(f"lmc: not stopping {pid} {prof}: {why} (--force stops it anyway)", file=sys.stderr)
+            rc = DENIED
+            continue
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.time() + 60
+        while _alive(pid, start) and time.time() < deadline:
+            time.sleep(0.5)
+        if _alive(pid, start):
+            print(f"lmc: {pid} {prof} still running 60 s after SIGTERM", file=sys.stderr)
+            rc = rc or 1
+            continue
+        _log(f"stopped {prof} pid={pid}{' force' if force else ''}")
+        print(f"lmc: stopped {pid} {prof}, released {reserve(cfg, prof)} GiB")
+    return rc
 
 
 def _tree(root):
@@ -326,6 +407,8 @@ def main(argv):
             return cmd_status()
         if argv[:1] == ["measure"]:
             return cmd_measure(argv[1:])
+        if argv[:1] == ["stop"]:
+            return cmd_stop(argv[1:])
     except (OSError, ValueError, KeyError) as e:  # bad profiles/ledger dir: refuse rather than load blind
         print(f"lmc: {e}", file=sys.stderr)
         return DENIED

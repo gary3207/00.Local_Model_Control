@@ -33,10 +33,10 @@ prev=qwen4
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
 # 이전 서버 종료·포트 해제만 기다린다. 메모리 판단은 다음 기동 때 lmc가 한다(LLM 자리는 항상 예약되어 있음).
 for _ in $(seq 1 120); do
-  pgrep -f '^[^ ]*/llama-server ' >/dev/null || lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null || break
+  pgrep -f '^[^ ]*/llama-server .*Qwen4-35B-A3B-GGUF/' >/dev/null || lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null || break
   sleep 1
 done
-if pgrep -f '^[^ ]*/llama-server ' >/dev/null; then echo "old server still running; not starting $want" >&2
+if pgrep -f '^[^ ]*/llama-server .*Qwen4-35B-A3B-GGUF/' >/dev/null || lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null; then echo "old server or port still running; not starting $want" >&2
 elif start "$want"; then echo "switched to $want"; exit 0
 else echo "start of $want failed (see logs/qwen-server.log, ~/.hermes/local-ai/lmc.log)" >&2; fi
 echo "restoring $prev" >&2
