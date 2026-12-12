@@ -291,26 +291,28 @@ def cmd_measure(args):
         root, until = child.pid, math.inf
     else:
         raise ValueError("usage: lmc measure --pid PID [SECONDS] | lmc measure -- CMD...")
-    w0 = _wired_gib()
-    peak = dict(rss=0.0, footprint=0.0, rss_plus_footprint=0.0, lifetime_max_footprint=0.0, wired=w0,
-                avail_min=available_gib())
+    w0, a0 = _wired_gib(), available_gib()
+    peak = dict(rss=0.0, footprint=0.0, lifetime_max_footprint=0.0, wired=w0, avail_min=a0)
     try:
         while time.time() < until and (child is None or child.poll() is None):
             rus = [r for r in map(_rusage, _tree(root)) if r]
             if not rus:
                 break
-            rss, fp = sum(r.resident_size for r in rus) / GIB, sum(r.phys_footprint for r in rus) / GIB
-            life = sum(r.lifetime_max_phys_footprint for r in rus) / GIB
-            for k, v in (("rss", rss), ("footprint", fp), ("rss_plus_footprint", rss + fp),
-                         ("lifetime_max_footprint", life), ("wired", _wired_gib()), ("avail_min", None)):
-                peak[k] = max(peak[k], v) if v is not None else min(peak[k], available_gib())
+            peak["rss"] = max(peak["rss"], sum(r.resident_size for r in rus) / GIB)
+            peak["footprint"] = max(peak["footprint"], sum(r.phys_footprint for r in rus) / GIB)
+            peak["lifetime_max_footprint"] = max(peak["lifetime_max_footprint"],
+                                                 sum(r.lifetime_max_phys_footprint for r in rus) / GIB)
+            peak["wired"] = max(peak["wired"], _wired_gib())
+            peak["avail_min"] = min(peak["avail_min"], available_gib())
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
     result = {k: round(v, 1) for k, v in peak.items()}
-    result["wired_before"], result["wired_delta"] = round(w0, 1), round(peak["wired"] - w0, 1)
-    # rss+footprint double counts anonymous pages: a deliberate upper bound
-    result["suggested_reserve_gib"] = math.ceil(max(peak["rss_plus_footprint"], peak["wired"] - w0) * 1.1)
+    result.update(wired_before=round(w0, 1), wired_delta=round(peak["wired"] - w0, 1),
+                  avail_before=round(a0, 1), avail_drop=round(a0 - peak["avail_min"], 1))
+    # Kernel-side growth, not rss+footprint: on MLX/Metal those double count (qwen-edit: 151 vs 48 wired, 58.8 GB MLX peak).
+    # Run alone; other jobs only inflate the drop. Compare with the runtime's own peak report (MLX, MPS) if it prints one.
+    result["suggested_reserve_gib"] = math.ceil(max(result["avail_drop"], result["wired_delta"]) * 1.15)
     print(json.dumps(result))
     return child.wait() if child else 0
 

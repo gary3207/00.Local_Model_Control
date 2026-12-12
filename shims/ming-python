@@ -1,0 +1,3 @@
+#!/bin/bash
+# Hermes mflux plugin entry: memory check by lmc, then the real program (same pid). Refused = exit 75.
+exec /usr/bin/python3 -I /Users/garylee/Hermes/Projects/00.Agent/00.Local_Model_Control/source/lmc.py run ming -- /Users/garylee/Hermes/Projects/00.Agent/00.Hermes/source/local-ai/.venv-ming/bin/python "$@"
