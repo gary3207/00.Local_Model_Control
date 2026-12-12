@@ -3,6 +3,8 @@
   "min_free_gib": 32,
   "llm_slot": ["qwen4"],
   "profiles": {
+    "heretic-qwen4": {"reserve_gib": 80,  "match": {"exe": "llama-server", "arg": "Qwen4-35B-A3B-Heretic"}},
+    "heretic-9b":    {"reserve_gib": 32,  "match": {"exe": "llama-server", "arg": "Qwen3.5-9B-Defiant-Fable-Heretic"}},
     "qwen4":         {"reserve_gib": 80,  "match": {"exe": "llama-server", "arg": "Qwen4-35B-A3B"}},
     "llama-other":   {"reserve_gib": 200, "match": {"exe": "llama-server"}},
     "ltx":           {"reserve_gib": 160, "match": {"exe": "ltx2_server.py"}},
