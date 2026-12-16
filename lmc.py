@@ -207,6 +207,14 @@ def busy(argv):
         if name == "llama-server":
             slots = _get(f"http://127.0.0.1:{_port(argv)}/slots")
             return "generating" if any(s.get("is_processing") for s in slots) else None
+        if name == "server.server" and any(a.endswith("/engine/splash") for a in argv):
+            status = _get(f"http://127.0.0.1:{_port(argv)}/status")
+            active = status["active_requests"]
+            prep = [status["frontend"][k] for k in ("active", "waiting")]
+            if (status["ready"] is not True or status["transport"]["status_stale"] is not False
+                    or not isinstance(active, list) or any(type(n) is not int or n < 0 for n in prep)):
+                return "state unknown (Splash status unavailable)"
+            return "generating" if active or any(prep) else None
         if name == "ltx2_server.py":  # same checks as scripts/ltx-idle-stop.sh
             token, base = (STATE / "ltx-token").read_text().strip(), f"http://127.0.0.1:{LTX_PORT}"
             if _get(base + "/api/generation/progress", token)["status"] == "running":

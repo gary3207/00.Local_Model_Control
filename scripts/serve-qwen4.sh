@@ -3,17 +3,16 @@
 # llama.cpp b13146, 127.0.0.1:8081, 슬롯 1개, 추측 디코딩 off. CTX/출력 상한은 모델별(아래 case). 교대는 llm-switch.sh로만 한다.
 # 사용: serve-qwen4.sh (LaunchAgent). 메모리 승인은 lmc(00.Local_Model_Control)가 한다: 거부 시 exit 75, 로그 ~/.hermes/local-ai/lmc.log
 ROOT="/Users/garylee/Hermes/Projects/00.Agent/00.Hermes/source/local-ai"
+# 기본 Splash 1.8.1; --llama-cpp는 비상 복구용(기존 경로와 옵션 유지).
 LMC="/Users/garylee/Hermes/Projects/00.Agent/00.Local_Model_Control/source/lmc.py"
-# launchd's default PATH omits Homebrew's ffmpeg and ffprobe, required for video input.
-export PATH="/opt/homebrew/bin:$PATH"
+if [ "${1:-}" != "--llama-cpp" ]; then exec /bin/bash "${LMC%/*}/scripts/serve-splash.sh"; fi
 TARGET="$(cat "$HOME/.hermes/local-ai/llm-model" 2>/dev/null)"
 # 출력 상한: 모델 카드 권장(추론 262,144 + 최종 131,072 = 393,216). 입력+출력은 CTX를 넘지 못한다.
 case "$TARGET" in
   *) PROFILE=qwen4  # lmc profiles.json 이름
      MODEL="$ROOT/models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
-     EXTRA=(--lora "$ROOT/models/Qwen4-35B-A3B-GGUF/qwen4-35b-a3b-multilingual-fix.gguf"
-            --mmproj "$ROOT/models/Qwen4-35B-A3B-GGUF/mmproj-Qwen4-35B-A3B-Q8_0.gguf")
-     CTX="${CTX:-524288}"; NPRED="${NPRED:-393216}" ;;  # 입력 약 131k + 권장 출력 393k
+     EXTRA=(--lora "$ROOT/models/Qwen4-35B-A3B-GGUF/qwen4-35b-a3b-multilingual-fix.gguf" --no-mmproj)
+     CTX="${CTX:-1000000}"; NPRED="${NPRED:-393216}" ;;  # 입력과 출력의 합이 CTX 이내
 esac
 if lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null 2>&1; then echo "port 8081 already in use; refusing to start" >&2; exit 75; fi
 # 다른 모델과의 공존 여부는 프로세스별 예약을 집계하는 lmc가 판단한다.

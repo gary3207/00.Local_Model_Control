@@ -33,7 +33,8 @@ lmc stop PID... [--force]
 | `lmc.py` | 승인 검사, 상태, 측정, 선택한 모델 종료 (Python 3.9 표준 라이브러리, `/usr/bin/python3 -I`) |
 | `profiles.json` | 상한, LLM 자리, 프로필별 예약(GiB)과 프로세스 식별 규칙 |
 | `shims/` | Hermes mflux 플러그인용 실행 진입점 (`image_gen.mflux.bin_dir`, `ming_python`) |
-| `scripts/serve-qwen4.sh` | 8081 Qwen4 상주 서버 (LaunchAgent `com.hermes.local-qwen4`), `lmc run qwen4`로 기동 |
+| `scripts/serve-qwen4.sh` | 8081 Qwen4 상주 서버 (LaunchAgent `com.hermes.local-qwen4`), 기본 `serve-splash.sh`; `--llama-cpp`는 기존 엔진으로 수동 복구할 때 사용 |
+| `scripts/serve-splash.sh` | Splash 1.8.1, 로컬 DFlash2·한국어 PEFT LoRA, 1,000,000토큰, `lmc run splash-qwen4` (80 GiB) |
 | `scripts/serve-heretic.sh` | 8082 Qwen4 Heretic 상주 서버, 이미지·비디오 입력 (LaunchAgent `com.hermes.local-heretic`), `lmc run heretic-qwen4`로 기동 |
 | `scripts/llm-switch.sh` | 8081 모델 교체, 실패 시 복원 |
 | `scripts/ltx-backend.sh` | LTX 백엔드 start/status/stop (`media-run.sh` → `lmc run ltx`) |

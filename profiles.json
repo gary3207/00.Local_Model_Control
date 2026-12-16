@@ -1,11 +1,12 @@
 {
   "cap_gib": 384,
   "min_free_gib": 32,
-  "llm_slot": ["qwen4"],
+  "llm_slot": ["qwen4", "splash-qwen4"],
   "profiles": {
     "heretic-qwen4": {"reserve_gib": 80,  "match": {"exe": "llama-server", "arg": "Qwen4-35B-A3B-Heretic"}},
     "qwen4":         {"reserve_gib": 80,  "match": {"exe": "llama-server", "arg": "Qwen4-35B-A3B-GGUF/"}},
     "llama-other":   {"reserve_gib": 200, "match": {"exe": "llama-server"}},
+    "splash-qwen4":   {"reserve_gib": 80,  "match": {"exe": "server.server", "arg": "--model unsloth/Qwen4-35B-A3B-GGUF .*?/engine/splash --port 8081(?: |$)"}},
     "splash":        {"reserve_gib": 80,  "match": {"exe": "server.server", "arg": "engine/splash"}},
     "ltx":           {"reserve_gib": 160, "match": {"exe": "ltx2_server.py"}},
     "qwen-image":    {"reserve_gib": 64,  "match": {"exe": "mflux-generate-qwen"}},

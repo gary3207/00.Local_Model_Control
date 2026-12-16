@@ -38,6 +38,16 @@ class Classify(unittest.TestCase):
         for want, argv in cases.items():
             self.assertEqual(lmc.classify(argv, CFG["profiles"]), want, argv)
 
+    def test_splash_residents_are_classified_separately(self):
+        prefix = ["/x/python3", "-u", "-P", "-m", "server.server", "/models/resolved", "--model"]
+        suffix = ["--binary", "/x/engine/splash", "--port"]
+        for port, model, profile in (
+            ("8081", "unsloth/Qwen4-35B-A3B-GGUF", "splash-qwen4"),
+            ("8083", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF", "splash"),
+            ("8083", "unsloth/Qwen4-35B-A3B-GGUF", "splash"),
+        ):
+            self.assertEqual(lmc.classify(prefix + [model] + suffix + [port], CFG["profiles"]), profile)
+
     def test_not_models(self):
         for argv in (["/usr/bin/python3", "-I", "/s/lmc.py", "run", "ltx", "--", ".venv/bin/python", "ltx2_server.py"],
                      ["/bin/bash", "-c", "python scripts/diarize.py a.wav"],
@@ -79,8 +89,8 @@ class Admit(unittest.TestCase):
 
 
 class Busy(unittest.TestCase):
-    def serve_slots(self, processing):
-        body = json.dumps([{"id": 0, "is_processing": processing}]).encode()
+    def serve_slots(self, processing, status=None):
+        body = json.dumps([{"id": 0, "is_processing": processing}] if status is None else status).encode()
 
         class H(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -93,6 +103,7 @@ class Busy(unittest.TestCase):
 
         srv = HTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return ["/x/llama-server", "-m", "m.gguf", "--port", str(srv.server_address[1])]
 
@@ -100,6 +111,20 @@ class Busy(unittest.TestCase):
         self.assertEqual(lmc.busy(self.serve_slots(True)), "generating")
         self.assertIsNone(lmc.busy(self.serve_slots(False)))
         self.assertIn("unknown", lmc.busy(["/x/llama-server", "-m", "m.gguf"]))  # no port: cannot check
+
+    def test_splash_busy_refuses_active_or_unreliable_status(self):
+        state = {"ready": True, "transport": {"status_stale": False},
+                 "active_requests": [], "frontend": {"active": 0, "waiting": 0}}
+
+        def check(status):
+            argv = self.serve_slots(False, status)
+            return lmc.busy([PY, "-m", "server.server", "--binary", "/x/engine/splash", *argv[-2:]])
+
+        self.assertIsNone(check(state))
+        self.assertEqual(check({**state, "active_requests": [{"phase": "decode"}]}), "generating")
+        self.assertEqual(check({**state, "frontend": {"active": 0, "waiting": 1}}), "generating")
+        self.assertIn("unknown", check({**state, "transport": {"status_stale": True}}))
+        self.assertIn("unknown", check({**state, "active_requests": None}))
 
     def test_one_shot_job_is_busy(self):
         self.assertIn("one-shot", lmc.busy([PY, "/Users/garylee/.local/bin/mflux-generate-qwen"]))

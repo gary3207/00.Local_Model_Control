@@ -7,7 +7,10 @@ STATE="$HOME/.hermes/local-ai/llm-model"
 LABEL="com.hermes.local-qwen4"; PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"; DOMAIN="gui/$(id -u)"
 
 file_of() { case "$1" in qwen4) echo Qwen4-35B-A3B ;; esac; }
-loaded() { curl -s -m 5 http://127.0.0.1:8081/props | python3 -c 'import json,sys;print(json.load(sys.stdin).get("model_path",""))' 2>/dev/null; }
+loaded() {
+  curl -fsS -m 5 http://127.0.0.1:8081/v1/models 2>/dev/null |
+    /usr/bin/python3 -c 'import json,sys;print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null
+}
 
 start() {  # $1 = target; 0 = 기동·확인 성공
   echo "$1" > "$STATE"
