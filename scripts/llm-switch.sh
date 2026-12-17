@@ -34,7 +34,7 @@ curl -s -m 5 http://127.0.0.1:8081/slots | grep -q '"is_processing":true' && { e
 prev=qwen4
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
-# 이전 서버 종료·포트 해제만 기다린다. 메모리 판단은 다음 기동 때 lmc가 한다(LLM 자리는 항상 예약되어 있음).
+# 이전 서버 종료·포트 해제만 기다린다. 메모리 판단은 다음 기동 때 lmc가 한다(꺼진 LLM은 예약을 잡지 않음).
 for _ in $(seq 1 120); do
   pgrep -f '^[^ ]*/llama-server .*Qwen4-35B-A3B-GGUF/' >/dev/null || lsof -nP -iTCP:8081 -sTCP:LISTEN >/dev/null || break
   sleep 1

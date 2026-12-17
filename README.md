@@ -1,70 +1,82 @@
 # Local Model Control (lmc)
 
-Mac Studio(M5 Ultra, 통합 메모리 512 GiB)에서 Hermes가 로컬 모델(LLM·이미지·영상·STT·화자분리)을 올리기 **직전에** 메모리 예약을 확인하고, 조건을 만족할 때만 실행하는 안전장치입니다. 상주 프로세스는 없습니다.
+**English** · [한국어](README.ko.md)
 
-## 동작
+A pre-launch memory guard for local AI models on a Mac Studio (M5 Ultra, 512 GiB unified memory) used by [Hermes Agent](https://hermes-agent.nousresearch.com). Right before Hermes loads a local model (LLM, image, video, speech-to-text, speaker diarization), `lmc` checks memory reservations and starts the model only when they fit. It runs no daemon: each launch path calls it, it decides, then it `exec`s the model.
 
-```
-lmc run <프로필> -- <명령...>
-```
-
-1. `~/.hermes/local-ai/lmc.lock`을 잡고(동시 요청은 한 건씩) 원장 `lmc-ledger.json`에서 종료된 항목을 지웁니다.
-2. 점유 = 원장 항목 예약 + 원장에 없지만 실행 중인 모델 프로세스의 예약. 꺼진 모델은 예약을 잡지 않습니다(8081 포함, 다시 켤 때 승인받음). `llm_slot` 프로필은 한 번에 하나만 뜹니다.
-3. `점유 + 새 예약 ≤ cap_gib`이고 커널 가용 메모리 `≥ 점유 + 새 예약 + min_free_gib`이면 원장에 기록하고 명령을 `exec`합니다(PID 유지). 먼저 승인된 프로세스가 아직 할당하지 않은 메모리를 다음 요청이 재사용하지 못하도록 기존 예약을 전액 반영합니다. 이미 메모리를 쓴 모델도 전액 반영하므로 메모리가 빡빡하면 보수적으로 거부할 수 있습니다. 거부는 **exit 75**이며 stderr에 부족량(`short N GiB`)과 내릴 후보(PID·프로필·포트·예약·현재 사용량)를 씁니다. 대기하지 않습니다.
-
-`lmc status`는 현재 예약과 가용 메모리를, `lmc measure`는 예약값을 정하기 위한 피크 메모리를 보여 줍니다. 결정 기록은 `~/.hermes/local-ai/lmc.log`에 남습니다.
-
-## 메모리가 부족할 때 (사용자가 내릴 모델 선택)
-
-8081(Qwen4)·8082(Qwen4 Heretic)는 기본으로 떠 있습니다. 다른 모델이 거부되면 Hermes는 부족량과 후보를 보여 주고 사용자가 고른 것만(복수 선택 가능) 내린 뒤 다시 시도합니다. 사용자의 선택 없이 내리지 않습니다.
+## How it works
 
 ```
-lmc stop PID... [--force]
+lmc run <profile> -- <command...>
 ```
 
-- 모델 프로세스만 종료합니다(SIGTERM, 최대 60초 대기). 모델이 아닌 PID는 거부합니다.
-- 사용 중이면 거부(exit 75): llama-server는 `/slots`, Splash는 `/status`를 확인합니다. LTX 수동·자동 종료는 백엔드의 `/api/system/shutdown-if-idle`로 통일합니다. 백엔드가 진행·대기 중 생성, Assistant 작업, 다운로드(IC-LoRA 포함)를 확인하고 로컬·LAN의 새 작업 접수를 닫은 뒤 종료합니다. 구버전 백엔드, 상태 미확인, 일회성 작업(mflux·STT 등)은 종료하지 않습니다. `--force`는 사용자가 중단을 승인했을 때만 씁니다.
-- 내린 상주 서버는 자동으로 다시 뜨지 않습니다(KeepAlive 꺼짐). 다시 켜기: `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081), `.../com.hermes.local-heretic` (8082). 다시 켤 때도 lmc 승인을 거칩니다. 8081이 꺼져 있으면 jev-router의 로컬 위임(`local-qwen4`)은 실패합니다.
+1. Takes `~/.hermes/local-ai/lmc.lock` (concurrent requests are decided one at a time) and drops finished entries from the ledger `lmc-ledger.json` (an entry lives while its PID and process start time match, within the same boot).
+2. Held = reservations of ledger entries + reservations of running model processes that are not in the ledger (started outside `lmc`). A stopped model holds nothing; it is checked again when it starts. Only one `llm_slot` profile runs at a time.
+3. Admits when `held + new ≤ cap_gib` **and** kernel-available memory `≥ held + new + min_free_gib`. Earlier reservations are charged in full, because an admitted model may not have allocated its memory yet. Admitted: writes the ledger entry and `exec`s the command (same PID). Refused: **exit 75**, with the shortfall (`short N GiB`) and the stop candidates (PID, profile, port, reservation, current footprint) on stderr. It never waits or queues.
 
-## 구성
-
-| 파일 | 역할 |
+| Command | Purpose |
 |---|---|
-| `lmc.py` | 승인 검사, 상태, 측정, 선택한 모델 종료 (Python 3.9 표준 라이브러리, `/usr/bin/python3 -I`) |
-| `profiles.json` | 상한, LLM 자리, 프로필별 예약(GiB)과 프로세스 식별 규칙 |
-| `shims/` | Hermes mflux 플러그인용 실행 진입점 (`image_gen.mflux.bin_dir`, `ming_python`) |
-| `scripts/serve-qwen4.sh` | 8081 Qwen4 상주 서버 (LaunchAgent `com.hermes.local-qwen4`), 기본 `serve-splash.sh`; `--llama-cpp`는 기존 엔진으로 수동 복구할 때 사용 |
-| `scripts/serve-splash.sh` | Splash 1.8.1, 로컬 DFlash2·한국어 PEFT LoRA, 1,000,000토큰, `lmc run splash-qwen4` (80 GiB) |
-| `scripts/serve-heretic.sh` | 8082 Qwen4 Heretic 상주 서버, 이미지·비디오 입력 (LaunchAgent `com.hermes.local-heretic`), `lmc run heretic-qwen4`로 기동 |
-| `scripts/llm-switch.sh` | 8081 모델 교체, 실패 시 복원 |
-| `scripts/ltx-backend.sh` | LTX 백엔드 start/status/stop (`media-run.sh` → `lmc run ltx`) |
-| `scripts/media-run.sh` | jev-router가 보는 `media-busy` 표시 파일 관리 |
-| `scripts/ltx-idle-stop.sh` | 20분 유휴 시 LTX 종료 (LaunchAgent `com.hermes.ltx-idle-stop`, 120초마다). 생성·다운로드 중이거나 상태를 모르면 종료하지 않음 |
-| `tests/test_lmc.py` | `/usr/bin/python3 -I -m unittest discover -s tests` |
+| `lmc run PROFILE -- CMD...` | admit and exec, or exit 75 with the reason |
+| `lmc status` | cap, held reservations, running model processes, available memory |
+| `lmc stop PID... [--force]` | stop model processes the user chose (see below) |
+| `lmc measure -- CMD...` / `lmc measure --pid PID [SECONDS]` | peak memory of a job, to set `reserve_gib` |
 
-## 예약값 (2026-12-12 실측 기준)
+Decisions are logged to `~/.hermes/local-ai/lmc.log`. Run with `/usr/bin/python3 -I lmc.py ...` (Python 3.9 standard library only).
 
-예약 = max(커널 가용 메모리 감소, wired 증가, 런타임 자체 피크) × 1.15~1.2. 프로세스 RSS+footprint는 MLX/Metal에서 2~3배 부풀어 쓰지 않습니다.
+## When memory is short (the user picks what to stop)
 
-| 프로필 | 예약 GiB | 측정 |
+Ports 8081 (Qwen4 on Splash) and 8082 (Qwen4 Heretic on llama.cpp) are resident by default. When another model is refused, Hermes shows the shortfall and the candidates, stops only the ones the user selects (several allowed), then retries. Nothing is stopped without the user's choice.
+
+- `lmc stop` only stops model processes (SIGTERM, waits up to 60 s) and refuses other PIDs.
+- It refuses a busy process (exit 75): llama-server is checked via `/slots`, Splash via `/status`. An unknown state also counts as busy, and one-shot jobs (mflux, STT, ...) are always refused. `--force` sends SIGTERM regardless; use it only when the user approved interrupting the work.
+- LTX (manual stop and the 20-minute idle stop) goes through the backend's `POST /api/system/shutdown-if-idle`. The backend checks running and queued generations, Assistant work and downloads (including IC-LoRA), closes admission for local and LAN requests, and only then exits. This endpoint is not in upstream LTX Desktop; apply [`patches/ltx-desktop-guarded-idle-shutdown.patch`](patches/ltx-desktop-guarded-idle-shutdown.patch) (applies to LTX Desktop `2ab055b`, Apache-2.0). Without it, `lmc stop` refuses LTX unless `--force` is given, and the idle stop never stops it.
+- Stopped resident servers do not restart by themselves (`KeepAlive` off). Restart with `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081) or `.../com.hermes.local-heretic` (8082); the restart is admitted by `lmc` too. While 8081 is down, jev-router's local delegation (`local-qwen4`) fails.
+
+## Files
+
+| Path | Role |
+|---|---|
+| `lmc.py` | admission, status, stop, measure |
+| `profiles.json` | cap, `llm_slot`, per-profile reservation (GiB) and process-matching rule |
+| `shims/` | entry points for the Hermes mflux image plugin (`image_gen.mflux.bin_dir`, `ming_python`) |
+| `scripts/serve-qwen4.sh` | 8081 entry point (LaunchAgent `com.hermes.local-qwen4`); runs `serve-splash.sh`. `--llama-cpp` is the manual fallback to llama.cpp |
+| `scripts/serve-splash.sh` | Splash 1.8.1 on 8081, DFlash2 draft, Korean PEFT LoRA, 1,000,000-token context, `lmc run splash-qwen4` |
+| `scripts/serve-heretic.sh` | 8082 Qwen4 Heretic on llama.cpp with image/video input (LaunchAgent `com.hermes.local-heretic`), `lmc run heretic-qwen4` |
+| `scripts/llm-switch.sh` | swap the llama.cpp model on 8081 with restore on failure (llama.cpp path only) |
+| `scripts/ltx-backend.sh` | LTX backend start/status/stop (`media-run.sh` → `lmc run ltx`; stop via `lmc stop`) |
+| `scripts/media-run.sh` | keeps the `media-busy` file that jev-router reads to avoid local delegation during LTX |
+| `scripts/ltx-idle-stop.sh` | LaunchAgent `com.hermes.ltx-idle-stop`, every 120 s: after 20 idle minutes asks the backend for a guarded shutdown |
+| `patches/` | LTX Desktop backend patch for the guarded shutdown |
+| `tests/test_lmc.py` | `/usr/bin/python3 -I -m unittest discover -s tests` (18 tests) |
+
+Callers on this Mac: the scripts above, the mflux shims, the `minimax-video` plugin (`lmc run ltx`), the PLAUD plugin's local STT (`stt`, `nemotron-diar`), and the STT/diarization skill instructions.
+
+## Reservations
+
+Reservation = max(drop in kernel-available memory, rise in wired memory, the runtime's own peak report) × 1.15–1.2, measured with the job running alone. Per-process RSS + footprint is not used: on MLX/Metal it overstates 2–3×.
+
+| Profile | GiB | Basis |
 |---|---|---|
-| qwen4 (LLM 자리) | 80 | ctx 524288, 162k 토큰 입력 처리 중 wired +33.8 GiB |
-| heretic-qwen4 | 80 | 미측정 잠정값 (같은 구조, ctx 262144 + mmproj 0.9 GB) |
-| ltx | 160 | 540p·1080p 5초: footprint 18.6·20.5 GiB (macOS는 디스크 스트리밍). 2160p·20초·50fps 미측정이라 여유를 둠 |
-| qwen-image / qwen-edit | 64 / 68 | MLX 피크 56.8 / 58.8 GB (1024²) |
-| z-image / fibo2-edit / ming | 32 / 28 / 30 | MLX 피크 25.8 / 17.9 GB, wired +24.2 GiB |
-| stt / nemotron-diar | 8 / 4 | wired +3.1 / +0.4 GiB (30분 음성) |
-| diarize (pyannote CPU) | 12 | 30분 음성 기준 |
-| llama-other | 200 | 프로필 없는 llama-server (미측정, 보수값) |
+| `splash-qwen4` (8081, llm_slot) | 80 | Splash `--max-memory 72G` plus margin. Full-load peak not measured |
+| `qwen4` (llama.cpp fallback, llm_slot) | 80 | ctx 524,288: wired +33.8 GiB during a 162k-token prompt. At ctx 1,000,000 a 900k-token prompt peaked at 26.3 GiB footprint, measured on an already-loaded server, so not a full-cost figure |
+| `heretic-qwen4` (8082) | 80 | provisional, not measured (same model size, ctx 262,144 + 0.9 GB mmproj) |
+| `splash` | 80 | other Splash servers, provisional |
+| `ltx` (also MiniMax video) | 160 | 540p / 1080p 5 s: footprint 18.6 / 20.5 GiB (macOS streams weights from disk). 2160p, 20 s, 50 fps not measured, hence the margin |
+| `qwen-image` / `qwen-edit` | 64 / 68 | MLX peak 56.8 / 58.8 GB at 1024² |
+| `z-image` / `fibo2-edit` / `ming` | 32 / 28 / 30 | MLX peak 25.8 / 17.9 GB; Ming wired +24.2 GiB |
+| `stt` / `nemotron-diar` | 8 / 4 | wired +3.1 / +0.4 GiB on 30 min of audio |
+| `diarize` (pyannote, CPU) | 12 | 30 min of audio: process RSS peak 3.7 GiB |
+| `llama-other` | 200 | any other llama-server; conservative, not measured |
 
-상한 `cap_gib` 384, `min_free_gib` 32.
+`cap_gib` 384, `min_free_gib` 32. Measured 2026-12-12 to 12-16.
 
-## 한계
+## Limits
 
-- Hermes 경로(위 스크립트·shim·스킬)로 띄운 모델만 사전 차단합니다. 그 밖에서 띄운 모델은 다음 검사 때 집계만 됩니다.
-- 실행 중 예약 초과는 감지하지 않습니다. 모델·설정이 바뀌면 `lmc measure`로 다시 재고 `profiles.json`을 고칩니다.
-- 경로는 이 Mac 기준 절대 경로입니다.
+- Only launches through the paths above are blocked before loading. A model started elsewhere (for example the LTX Desktop app from Finder) is counted at the next check, not prevented.
+- STT and diarization run by the agent are gated only because the skill tells it to use `lmc run`; nothing forces it. The PLAUD plugin path is enforced in code.
+- `lmc` does not watch memory after admission. A job that exceeds its reservation is not detected, and the LTX backend's memory per job (for example 2160p) is not limited by `lmc`. Re-measure with `lmc measure` when a model or its settings change.
+- Paths are absolute paths on this Mac.
 
-## 라이선스
+## License
 
-MIT
+MIT. The patch in `patches/` modifies LTX Desktop, which is Apache-2.0.

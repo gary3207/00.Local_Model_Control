@@ -1,0 +1,293 @@
+From 22a0016b1b8925ec12ed6b28bcb1c814e7984dfa Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=EC=9D=B4=EC=9A=A9=EC=A4=80?=
+ <garylee@Garys-Mac-Studio.local>
+Date: Thu, 17 Dec 2026 16:28:38 +0900
+Subject: [PATCH] Fence accepted LTX work before idle shutdown
+
+---
+ backend/_routes/health.py             |  29 ++++++++
+ backend/app_factory.py                |   7 +-
+ backend/handlers/assistant_handler.py |   5 ++
+ backend/remote/controller.py          |   6 +-
+ backend/server_utils/idle_shutdown.py |  42 +++++++++++
+ backend/tests/test_idle_shutdown.py   | 101 ++++++++++++++++++++++++++
+ 6 files changed, 188 insertions(+), 2 deletions(-)
+ create mode 100644 backend/server_utils/idle_shutdown.py
+ create mode 100644 backend/tests/test_idle_shutdown.py
+
+diff --git a/backend/_routes/health.py b/backend/_routes/health.py
+index d66789c..03deb43 100644
+--- a/backend/_routes/health.py
++++ b/backend/_routes/health.py
+@@ -8,6 +8,7 @@ import signal
+ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+ 
+ from api_types import GpuInfoResponse, HealthResponse, MpsMemoryResponse
++from server_utils.idle_shutdown import IDLE_SHUTDOWN_PATH, ShutdownState
+ from state import get_state_service
+ from app_handler import AppHandler
+ 
+@@ -41,3 +42,31 @@ def route_shutdown(background_tasks: BackgroundTasks, request: Request) -> dict[
+ 
+     background_tasks.add_task(_shutdown_process)
+     return {"status": "shutting_down"}
++
++
++@router.post(IDLE_SHUTDOWN_PATH, include_in_schema=False)
++async def route_shutdown_if_idle(
++    background_tasks: BackgroundTasks, request: Request, pid: int,
++    handler: AppHandler = Depends(get_state_service),
++) -> dict[str, str]:
++    gate: ShutdownState | None = request.app.state.idle_shutdown_gate
++    if gate is None or not request.client or request.client.host not in {"127.0.0.1", "::1"}:
++        raise HTTPException(status_code=403, detail="Forbidden")
++    # Check and close under the same lock used by both HTTP servers.
++    with gate.lock:
++        if pid != os.getpid() or gate.pending or gate.writes:
++            raise HTTPException(status_code=409, detail="Backend is busy, closing, or has a different PID")
++        queue = handler.queued_generations.get_queue_snapshot()
++        if (queue.active or queue.queued or handler.generation.get_generation_progress().status == "running"
++                or handler.assistant.has_pending_work()
++                or handler.downloads.get_active_download().session_id
++                or handler.catalog.get_active_lora_download().session_id
++                or handler.catalog.get_active_ic_lora_download().session_id
++                or handler.custom_loras.get_active_import().session_id):
++            raise HTTPException(status_code=409, detail="Backend has unfinished generation, assistant or download work")
++        download = handler.assistant_models.list_models().download
++        if download and download.status == "downloading":
++            raise HTTPException(status_code=409, detail="Backend has an assistant model download")
++        gate.pending = True
++    background_tasks.add_task(_shutdown_process)
++    return {"status": "shutting_down"}
+diff --git a/backend/app_factory.py b/backend/app_factory.py
+index a70c3e8..4cbcb2b 100644
+--- a/backend/app_factory.py
++++ b/backend/app_factory.py
+@@ -42,6 +42,7 @@ from api_types import HTTPErrorResponse
+ from http_exception_handlers import install_http_exception_handlers
+ from security_headers import install_security_headers
+ from remote.controller import RemoteExposureController, remote_controller_from_app
++from server_utils.idle_shutdown import IdleShutdownGate, ShutdownState
+ from state import get_state_service, init_state_service
+ 
+ if TYPE_CHECKING:
+@@ -91,8 +92,12 @@ def create_app(
+             handler.generation_queue.stop()
+ 
+     app = FastAPI(title=title, responses=DEFAULT_ERROR_RESPONSES, lifespan=lifespan)
++    gate = ShutdownState() if auth_token else None
++    app.state.idle_shutdown_gate = gate
++    if gate is not None:
++        app.add_middleware(IdleShutdownGate, state=gate)
+     app.state.admin_token = admin_token  # type: ignore[attr-defined]
+-    app.state.remote_controller = RemoteExposureController(handler)  # type: ignore[attr-defined]
++    app.state.remote_controller = RemoteExposureController(handler, shutdown_gate=gate)  # type: ignore[attr-defined]
+     app.dependency_overrides[get_state_service] = lambda: handler
+     init_state_service(handler)
+     app.add_middleware(
+diff --git a/backend/handlers/assistant_handler.py b/backend/handlers/assistant_handler.py
+index 85065bc..e1653ea 100644
+--- a/backend/handlers/assistant_handler.py
++++ b/backend/handlers/assistant_handler.py
+@@ -288,6 +288,11 @@ class AssistantHandler:
+             except Exception as exc:
+                 log_background_exception("assistant-recovery", exc)
+ 
++    def has_pending_work(self) -> bool:
++        """App-loop only: include drain tasks between finishing and starting queued turns."""
++        with self._lock:
++            return bool(self._active or self._drains)
++
+     async def shutdown(self) -> None:
+         self._running = False
+         self._closed = True
+diff --git a/backend/remote/controller.py b/backend/remote/controller.py
+index ff1bebd..0c68930 100644
+--- a/backend/remote/controller.py
++++ b/backend/remote/controller.py
+@@ -16,6 +16,7 @@ from remote.app import create_remote_app
+ from remote.net import ENV_AUTH, advertised_lan_urls, bound_server_port, origin_url, remote_port, resolve_client_dir
+ from remote.pairing import PairedDevicePublic, RemotePairing
+ from remote.status import RemoteStatusResponse
++from server_utils.idle_shutdown import IdleShutdownGate, ShutdownState
+ from state.app_settings import RemoteExposure, remote_is_on
+ 
+ if TYPE_CHECKING:
+@@ -52,8 +53,9 @@ class _Stopping:
+ 
+ 
+ class RemoteExposureController:
+-    def __init__(self, handler: AppHandler) -> None:
++    def __init__(self, handler: AppHandler, *, shutdown_gate: ShutdownState | None = None) -> None:
+         self._handler = handler
++        self._shutdown_gate = shutdown_gate
+         self._lock = threading.Lock()
+         self._ownership: _Running | _Stopping | None = None
+         self._exposure: RemoteExposure = "off"
+@@ -177,6 +179,8 @@ class RemoteExposureController:
+             pairing=self._pairing,
+             client_dir=resolve_client_dir(),
+         )
++        if self._shutdown_gate is not None:
++            app.add_middleware(IdleShutdownGate, state=self._shutdown_gate)
+         log_config: dict[str, object] = {
+             "version": 1,
+             "disable_existing_loggers": False,
+diff --git a/backend/server_utils/idle_shutdown.py b/backend/server_utils/idle_shutdown.py
+new file mode 100644
+index 0000000..cf85346
+--- /dev/null
++++ b/backend/server_utils/idle_shutdown.py
+@@ -0,0 +1,42 @@
++"""Shared write admission for the local and LAN LTX HTTP servers."""
++from dataclasses import dataclass, field
++from threading import Lock
++
++from starlette.responses import JSONResponse
++from starlette.types import ASGIApp, Receive, Scope, Send
++
++from _routes._errors import build_http_error_response
++
++IDLE_SHUTDOWN_PATH = "/api/system/shutdown-if-idle"
++
++
++@dataclass
++class ShutdownState:
++    lock: Lock = field(default_factory=Lock)
++    pending: bool = False
++    writes: int = 0
++
++
++class IdleShutdownGate:
++    def __init__(self, app: ASGIApp, state: ShutdownState) -> None:
++        self.app = app
++        self.state = state
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if (scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}
++                or scope["path"] == IDLE_SHUTDOWN_PATH):
++            await self.app(scope, receive, send)
++            return
++        with self.state.lock:
++            admitted = not self.state.pending
++            if admitted:
++                self.state.writes += 1
++        if not admitted:
++            await JSONResponse(status_code=503, content=build_http_error_response(
++                503, "Server is shutting down").model_dump())(scope, receive, send)
++            return
++        try:
++            await self.app(scope, receive, send)
++        finally:
++            with self.state.lock:
++                self.state.writes -= 1
+diff --git a/backend/tests/test_idle_shutdown.py b/backend/tests/test_idle_shutdown.py
+new file mode 100644
+index 0000000..51d7730
+--- /dev/null
++++ b/backend/tests/test_idle_shutdown.py
+@@ -0,0 +1,101 @@
++"""Exercise the authenticated shutdown path without loading models or signalling the test process."""
++import asyncio
++import os
++import unittest
++from types import SimpleNamespace as Obj
++from unittest.mock import Mock, patch
++
++import httpx
++
++from app_factory import create_app
++
++
++class IdleShutdown(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.handler = Mock()
++        self.handler.generation.get_generation_progress.return_value = Obj(status='idle')
++        self.handler.queued_generations.get_queue_snapshot.return_value = Obj(active=[], queued=[])
++        self.handler.downloads.get_active_download.return_value = Obj(session_id=None)
++        self.handler.catalog.get_active_lora_download.return_value = Obj(session_id=None)
++        self.handler.catalog.get_active_ic_lora_download.return_value = Obj(session_id=None)
++        self.handler.custom_loras.get_active_import.return_value = Obj(session_id=None)
++        self.handler.assistant_models.list_models.return_value = Obj(download=None)
++        self.handler.assistant.has_pending_work.return_value = False
++        with patch('app_factory.RemoteExposureController') as controller:
++            self.app = create_app(handler=self.handler, auth_token='test-only')
++        self.remote_gate = controller.call_args.kwargs.get('shutdown_gate')
++        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url='http://127.0.0.1')
++        self.addAsyncCleanup(self.client.aclose)
++
++    async def stop(self, pid: int | None = None, token: str = 'test-only') -> httpx.Response:
++        return await self.client.post('/api/system/shutdown-if-idle', params={'pid': pid or os.getpid()},
++                                      headers={'Authorization': f'Bearer {token}'})
++
++    async def test_preserves_ic_lora_download_and_queued_generation(self):
++        with patch('_routes.health._shutdown_process') as shutdown:
++            self.handler.catalog.get_active_ic_lora_download.return_value = Obj(session_id='in-progress')
++            self.assertEqual((await self.stop()).status_code, 409)
++            self.handler.catalog.get_active_ic_lora_download.return_value = Obj(session_id=None)
++            self.handler.queued_generations.get_queue_snapshot.return_value = Obj(active=[], queued=['job'])
++            self.assertEqual((await self.stop()).status_code, 409)
++            shutdown.assert_not_called()
++
++    async def test_assistant_work_keeps_backend_running(self):
++        self.handler.assistant.has_pending_work.return_value = True
++        with patch('_routes.health._shutdown_process') as shutdown:
++            self.assertEqual((await self.stop()).status_code, 409)
++            shutdown.assert_not_called()
++
++    async def test_remote_write_uses_same_shutdown_gate(self):
++        self.assertIsNotNone(self.remote_gate)
++        from fastapi import FastAPI
++        from server_utils.idle_shutdown import IdleShutdownGate
++
++        remote = FastAPI()
++        remote.add_middleware(IdleShutdownGate, state=self.remote_gate)
++        entered, release = asyncio.Event(), asyncio.Event()
++
++        @remote.post('/remote-write')
++        async def write() -> dict[str, str]:
++            entered.set()
++            await release.wait()
++            return {}
++
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=remote), base_url='http://remote') as client:
++            with patch('_routes.health._shutdown_process'):
++                task = asyncio.create_task(client.post('/remote-write'))
++                await asyncio.wait_for(entered.wait(), 5)
++                try:
++                    self.assertEqual((await self.stop()).status_code, 409)
++                finally:
++                    release.set()
++                    self.assertEqual((await task).status_code, 200)
++                self.assertEqual((await self.stop()).status_code, 200)
++                self.assertEqual((await client.post('/remote-write')).status_code, 503)
++
++    async def test_active_write_and_shutdown_do_not_overlap(self):
++        entered, release = asyncio.Event(), asyncio.Event()
++
++        @self.app.post('/test-write')
++        async def write() -> dict[str, str]:
++            entered.set()
++            await release.wait()
++            return {}
++
++        async def call_write():
++            return await self.client.post('/test-write', headers={'Authorization': 'Bearer test-only'})
++
++        with patch('_routes.health._shutdown_process') as shutdown:
++            task = asyncio.create_task(call_write())
++            await asyncio.wait_for(entered.wait(), 5)
++            try:
++                self.assertEqual((await self.stop()).status_code, 409)
++                shutdown.assert_not_called()
++            finally:
++                release.set()
++                self.assertEqual((await task).status_code, 200)
++            self.assertEqual((await self.stop(pid=os.getpid() + 1)).status_code, 409)
++            self.assertEqual((await self.stop(token='bad')).status_code, 401)
++            self.assertEqual((await self.stop()).status_code, 200)
++            self.assertEqual((await call_write()).status_code, 503)
++            shutdown.assert_called_once()
+-- 
+2.54.0 (Apple Git-157)
+
