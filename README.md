@@ -10,7 +10,7 @@ lmc run <프로필> -- <명령...>
 
 1. `~/.hermes/local-ai/lmc.lock`을 잡고(동시 요청은 한 건씩) 원장 `lmc-ledger.json`에서 종료된 항목을 지웁니다.
 2. 점유 = 원장 항목 예약 + 원장에 없지만 실행 중인 모델 프로세스의 예약. 꺼진 모델은 예약을 잡지 않습니다(8081 포함, 다시 켤 때 승인받음). `llm_slot` 프로필은 한 번에 하나만 뜹니다.
-3. `점유 + 새 예약 ≤ cap_gib` 이고 커널 가용 메모리 `≥ 새 예약 + min_free_gib`이면 원장에 기록하고 명령을 `exec`합니다(PID 유지). 아니면 **exit 75**로 끝나며 stderr에 부족량(`short N GiB`)과 내릴 후보(실행 중인 모델의 PID·프로필·포트·예약·현재 사용량)를 씁니다. 대기하지 않습니다.
+3. `점유 + 새 예약 ≤ cap_gib`이고 커널 가용 메모리 `≥ 점유 + 새 예약 + min_free_gib`이면 원장에 기록하고 명령을 `exec`합니다(PID 유지). 먼저 승인된 프로세스가 아직 할당하지 않은 메모리를 다음 요청이 재사용하지 못하도록 기존 예약을 전액 반영합니다. 이미 메모리를 쓴 모델도 전액 반영하므로 메모리가 빡빡하면 보수적으로 거부할 수 있습니다. 거부는 **exit 75**이며 stderr에 부족량(`short N GiB`)과 내릴 후보(PID·프로필·포트·예약·현재 사용량)를 씁니다. 대기하지 않습니다.
 
 `lmc status`는 현재 예약과 가용 메모리를, `lmc measure`는 예약값을 정하기 위한 피크 메모리를 보여 줍니다. 결정 기록은 `~/.hermes/local-ai/lmc.log`에 남습니다.
 
@@ -23,7 +23,7 @@ lmc stop PID... [--force]
 ```
 
 - 모델 프로세스만 종료합니다(SIGTERM, 최대 60초 대기). 모델이 아닌 PID는 거부합니다.
-- 사용 중이면 거부(exit 75): llama-server는 `/slots`의 `is_processing`, LTX는 생성·다운로드 진행 상태로 판단하고, 상태를 모르거나 일회성 작업(mflux·STT 등)이면 거부합니다. `--force`는 사용자가 중단을 승인했을 때만 씁니다.
+- 사용 중이면 거부(exit 75): llama-server는 `/slots`, Splash는 `/status`를 확인합니다. LTX 수동·자동 종료는 백엔드의 `/api/system/shutdown-if-idle`로 통일합니다. 백엔드가 진행·대기 중 생성, Assistant 작업, 다운로드(IC-LoRA 포함)를 확인하고 로컬·LAN의 새 작업 접수를 닫은 뒤 종료합니다. 구버전 백엔드, 상태 미확인, 일회성 작업(mflux·STT 등)은 종료하지 않습니다. `--force`는 사용자가 중단을 승인했을 때만 씁니다.
 - 내린 상주 서버는 자동으로 다시 뜨지 않습니다(KeepAlive 꺼짐). 다시 켜기: `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081), `.../com.hermes.local-heretic` (8082). 다시 켤 때도 lmc 승인을 거칩니다. 8081이 꺼져 있으면 jev-router의 로컬 위임(`local-qwen4`)은 실패합니다.
 
 ## 구성

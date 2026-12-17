@@ -8,8 +8,9 @@
   lmc stop PID... [--force]              stop model processes the user chose; refuses busy ones without --force
 
 Admission: sum of reservations of running model processes (ledger entries + model processes not in the
-ledger) + new reservation <= cap_gib, and kernel-available memory >= reservation + min_free_gib. Only one
-llm_slot profile runs at a time. A refusal prints the shortfall and the running models (stop candidates).
+ledger) + new reservation <= cap_gib, and kernel-available memory covers all reservations plus
+min_free_gib. Only one llm_slot profile runs at a time. A refusal prints the shortfall and the
+running models (stop candidates).
 """
 import ctypes
 import fcntl
@@ -172,9 +173,10 @@ def admit(cfg, name, pid, rows, avail):
     add, total = reserve(cfg, name), occupied(cfg, rows)
     if total + add > cfg["cap_gib"]:
         return f"reserved {total} + {name} {add} > cap {cfg['cap_gib']} GiB, short {total + add - cfg['cap_gib']} GiB"
-    need = add + cfg["min_free_gib"]
+    # shortcut: charge full live reservations, even if partly allocated, until macOS can reliably attribute unified memory.
+    need = total + add + cfg["min_free_gib"]
     if avail < need:
-        return (f"available {avail:.0f} GiB < {name} {add} + min_free {cfg['min_free_gib']} GiB,"
+        return (f"available {avail:.0f} GiB < held {total} + {name} {add} + min_free {cfg['min_free_gib']} GiB,"
                 f" short {math.ceil(need - avail)} GiB")
     return None
 
@@ -200,6 +202,24 @@ def _get(url, token=None):
         return json.load(r)
 
 
+def _stop_ltx(pid):
+    # The backend checks for work and closes admission before signalling itself.
+    try:
+        token = (STATE / "ltx-token").read_text().strip()
+        req = urllib.request.Request(f"http://127.0.0.1:{LTX_PORT}/api/system/shutdown-if-idle?pid={pid}",
+                                     headers={"Authorization": f"Bearer {token}"}, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            if json.load(r).get("status") == "shutting_down":
+                return None
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return "LTX busy, closing, or PID changed"
+        return f"LTX guarded shutdown unavailable (HTTP {e.code})"
+    except Exception as e:
+        return f"LTX guarded shutdown unavailable ({type(e).__name__})"
+    return "LTX guarded shutdown not confirmed"
+
+
 def busy(argv):
     """Why this model process must not be stopped now, or None when it is idle."""
     name = program(argv)[0]
@@ -215,14 +235,6 @@ def busy(argv):
                     or not isinstance(active, list) or any(type(n) is not int or n < 0 for n in prep)):
                 return "state unknown (Splash status unavailable)"
             return "generating" if active or any(prep) else None
-        if name == "ltx2_server.py":  # same checks as scripts/ltx-idle-stop.sh
-            token, base = (STATE / "ltx-token").read_text().strip(), f"http://127.0.0.1:{LTX_PORT}"
-            if _get(base + "/api/generation/progress", token)["status"] == "running":
-                return "generating"
-            for path in ("/api/models/download/active", "/api/loras/download/active"):
-                if _get(base + path, token).get("session_id"):
-                    return "downloading"
-            return None
     except Exception as e:  # any failure (bad port, down, auth, odd JSON) means unknown: never stop on a guess
         return f"state unknown ({type(e).__name__})"
     return "one-shot job in progress"
@@ -332,12 +344,16 @@ def cmd_stop(args):
             rc = rc or 1
             continue
         start, argv, _ = procs[pid]
-        why = None if force else busy(argv)
+        graceful_ltx = not force and program(argv)[0] == "ltx2_server.py"
+        if not _alive(pid, start):
+            continue
+        why = _stop_ltx(pid) if graceful_ltx else (None if force else busy(argv))
         if why:
             print(f"lmc: not stopping {pid} {prof}: {why} (--force stops it anyway)", file=sys.stderr)
             rc = DENIED
             continue
-        os.kill(pid, signal.SIGTERM)
+        if not graceful_ltx and _alive(pid, start):
+            os.kill(pid, signal.SIGTERM)
         deadline = time.time() + 60
         while _alive(pid, start) and time.time() < deadline:
             time.sleep(0.5)

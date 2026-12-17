@@ -9,6 +9,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 SRC = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SRC))
@@ -83,6 +84,13 @@ class Admit(unittest.TestCase):
         self.assertIn("short 1 GiB", lmc.admit(CFG_T, "big", 1, [], 69))   # needs 60 + 10
         self.assertIsNone(lmc.admit(CFG_T, "big", 1, [], 70))
 
+    def test_unallocated_reservations_cannot_reuse_available_memory(self):
+        # The kernel has not charged the first job yet. Both fit the reservation cap.
+        self.assertIsNone(lmc.admit(CFG_T, "big", 1, [], 72))
+        rows = [("big", 1, True)]
+        self.assertIn("short 3 GiB", lmc.admit(CFG_T, "small", 2, rows, 72))
+        self.assertIsNone(lmc.admit(CFG_T, "small", 2, rows, 75))
+
     def test_removed_profile_counts_as_largest(self):
         self.assertIsNone(lmc.admit(CFG_T, "small", 2, [("gone", 1, True)], 500))     # 60 + 5
         self.assertIn("> cap", lmc.admit(CFG_T, "big", 2, [("gone", 1, True)], 500))  # 60 + 60
@@ -125,6 +133,22 @@ class Busy(unittest.TestCase):
         self.assertEqual(check({**state, "frontend": {"active": 0, "waiting": 1}}), "generating")
         self.assertIn("unknown", check({**state, "transport": {"status_stale": True}}))
         self.assertIn("unknown", check({**state, "active_requests": None}))
+
+    def test_ltx_graceful_stop_is_delegated_to_the_backend(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            state = Path(dirname)
+            (state / "ltx-token").write_text("test-token")
+            pid = 4321
+            with patch.object(lmc, "STATE", state), patch.object(lmc, "processes", return_value={
+                pid: (1, [PY, "ltx2_server.py"], None)
+            }), patch.object(lmc, "_alive", side_effect=[True, False, False]), patch.object(lmc.os, "kill") as kill, \
+                    patch.object(lmc.urllib.request, "urlopen") as request:
+                request.return_value.__enter__.return_value.read.return_value = b'{"status":"shutting_down"}'
+                self.assertEqual(lmc.cmd_stop([str(pid)]), 0)
+                kill.assert_not_called()
+                req = request.call_args.args[0]
+                self.assertEqual(req.get_method(), "POST")
+                self.assertTrue(req.full_url.endswith(f"/api/system/shutdown-if-idle?pid={pid}"))
 
     def test_one_shot_job_is_busy(self):
         self.assertIn("one-shot", lmc.busy([PY, "/Users/garylee/.local/bin/mflux-generate-qwen"]))

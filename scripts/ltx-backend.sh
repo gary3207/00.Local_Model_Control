@@ -48,9 +48,10 @@ cmd_start() {
 }
 
 cmd_stop() {
-  if running; then
-    for P in $(pgrep -f "$PROC_PATTERN"); do kill -TERM "$P"; done
-    for i in $(seq 1 30); do running || break; sleep 2; done
+  # pgrep prints only numeric PIDs; lmc rechecks process identity before requesting shutdown.
+  set -- $(pgrep -f "$PROC_PATTERN")
+  if [ "$#" -gt 0 ]; then
+    /usr/bin/python3 -I "$LMC" stop "$@" || return $?
   fi
   running && { echo "backend still running" >&2; return 1; }
   # 래퍼가 종료되면서 잠금을 지우는지 확인
