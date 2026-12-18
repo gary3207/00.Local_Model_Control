@@ -33,6 +33,7 @@ class Classify(unittest.TestCase):
             "fibo2-edit": [PY, "/Users/garylee/.local/bin/mflux-generate-fibo2-edit"],
             "ming": ["/v/.venv-ming/bin/python", "-m", "ming_mlx.generate", "--model", "/m"],
             "stt": ["/b/transcribe-cli", "-m", "/m/cohere-transcribe-2.0-Q8_0.gguf", "a.wav"],
+            "stt-server": ["/usr/bin/python3", "-I", "/s/scripts/stt_server.py", "--port", "8090", "-m", "/m/c.gguf"],
             "nemotron-diar": ["/b/transcribe-cli", "-q", "-m", "/m/Nemotron-3-Diarization-Q8_0.gguf", "a.wav"],
             "diarize": ["/v/.venv-pyannote/bin/python3", "-u", "scripts/diarize.py", "a.wav", "o.json", "4"],
         }
@@ -152,6 +153,13 @@ class Busy(unittest.TestCase):
 
     def test_one_shot_job_is_busy(self):
         self.assertIn("one-shot", lmc.busy([PY, "/Users/garylee/.local/bin/mflux-generate-qwen"]))
+
+    def test_stt_server_busy_only_while_transcribing(self):
+        def check(status):
+            return lmc.busy(["/usr/bin/python3", "-I", "stt_server.py", "-m", "m", *self.serve_slots(False, status)[-2:]])
+        self.assertIsNone(check({"busy": False}))
+        self.assertEqual(check({"busy": True}), "transcribing")
+        self.assertIn("unknown", check({}))  # odd reply: never stop on a guess
 
 
 class Ledger(unittest.TestCase):

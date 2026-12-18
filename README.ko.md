@@ -25,12 +25,12 @@ lmc run <프로필> -- <명령...>
 
 ## 메모리가 부족할 때 (사용자가 내릴 모델 선택)
 
-8081(Splash의 Qwen4)과 8082(llama.cpp의 Qwen4 Heretic)는 기본으로 떠 있습니다. 다른 모델이 거부되면 Hermes는 부족량과 후보를 보여 주고, 사용자가 고른 것만(복수 선택 가능) 내린 뒤 다시 시도합니다. 사용자의 선택 없이 내리지 않습니다.
+8081(Splash의 Qwen4), 8082(llama.cpp의 Qwen4 Heretic), 8090(Cohere Transcribe 2 STT)은 기본으로 떠 있습니다. 다른 모델이 거부되면 Hermes는 부족량과 후보를 보여 주고, 사용자가 고른 것만(복수 선택 가능) 내린 뒤 다시 시도합니다. 사용자의 선택 없이 내리지 않습니다.
 
 - `lmc stop`은 모델 프로세스만 종료합니다(SIGTERM, 최대 60초 대기). 모델이 아닌 PID는 거부합니다.
 - 사용 중이면 거부합니다(exit 75). llama-server는 `/slots`, Splash는 `/status`로 확인하고, 상태를 알 수 없으면 사용 중으로 봅니다. 일회성 작업(mflux, STT 등)은 항상 거부합니다. `--force`는 상태와 관계없이 SIGTERM을 보내므로, 사용자가 작업 중단을 승인했을 때만 씁니다.
 - LTX(수동 종료와 20분 유휴 종료)는 백엔드의 `POST /api/system/shutdown-if-idle`로 내립니다. 백엔드가 진행·대기 중인 생성, Assistant 작업, 다운로드(IC-LoRA 포함)를 확인하고, 로컬·LAN의 새 작업 접수를 닫은 뒤 종료합니다. 이 엔드포인트는 원본 LTX Desktop에 없으므로 [`patches/ltx-desktop-guarded-idle-shutdown.patch`](patches/ltx-desktop-guarded-idle-shutdown.patch)를 적용해야 합니다(LTX Desktop `2ab055b` 기준, Apache-2.0). 패치가 없으면 `lmc stop`은 `--force` 없이는 LTX를 거부하고, 유휴 종료는 LTX를 내리지 않습니다.
-- 내린 상주 서버는 자동으로 다시 뜨지 않습니다(`KeepAlive` 꺼짐). 다시 켜기: `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081), `.../com.hermes.local-heretic` (8082). 다시 켤 때도 `lmc` 승인을 거칩니다. 8081이 꺼져 있으면 jev-router의 로컬 위임(`local-qwen4`)은 실패합니다.
+- 내린 상주 서버는 자동으로 다시 뜨지 않습니다(`KeepAlive` 꺼짐). 다시 켜기: `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081), `.../com.hermes.local-heretic` (8082), `.../com.hermes.local-stt` (8090). 다시 켤 때도 `lmc` 승인을 거칩니다. 8081이 꺼져 있으면 jev-router의 로컬 위임(`local-qwen4`)은 실패합니다.
 
 ## 구성
 
@@ -47,9 +47,11 @@ lmc run <프로필> -- <명령...>
 | `scripts/media-run.sh` | LTX 실행 중 jev-router가 로컬 위임을 피하도록 `media-busy` 파일 관리 |
 | `scripts/ltx-idle-stop.sh` | LaunchAgent `com.hermes.ltx-idle-stop`, 120초마다 실행. 20분 유휴 시 백엔드에 안전 종료 요청 |
 | `patches/` | 안전 종료용 LTX Desktop 백엔드 패치 |
-| `tests/test_lmc.py` | `/usr/bin/python3 -I -m unittest discover -s tests` (18개) |
+| `scripts/stt_server.py` | 8090 상주 STT. transcribe.cpp 모델 하나를 올려 두고(Python 바인딩, `build-shared` dylib) 요청을 한 건씩 처리. `GET /status`의 busy로 `lmc stop`이 작업 중 종료를 거부 (LaunchAgent `com.hermes.local-stt`, `lmc run stt-server`) |
+| `scripts/stt_client.py` | PLAUD·Hermes 음성 메시지의 STT 진입점. 8090을 쓰고, 꺼져 있으면 일회성 `lmc run stt -- transcribe-cli`. 출력은 transcribe-cli 형식 |
+| `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (23개) |
 
-이 Mac의 호출 경로: 위 스크립트, mflux shim, `minimax-video` 플러그인(`lmc run ltx`), PLAUD 플러그인의 로컬 STT(`stt`, `nemotron-diar`), STT·화자분리 스킬 지시.
+이 Mac의 호출 경로: 위 스크립트, mflux shim, `minimax-video` 플러그인(`lmc run ltx`), PLAUD 플러그인의 로컬 STT(`stt_client.py`, `nemotron-diar`), Hermes 음성 메시지 STT 명령 공급자(`stt_client.py`), STT·화자분리 스킬 지시.
 
 ## 예약값
 
@@ -65,6 +67,7 @@ lmc run <프로필> -- <명령...>
 | `qwen-image` / `qwen-edit` | 64 / 68 | 1024²에서 MLX 피크 56.8 / 58.8 GB |
 | `z-image` / `fibo2-edit` / `ming` | 32 / 28 / 30 | MLX 피크 25.8 / 17.9 GB, Ming wired +24.2 GiB |
 | `stt` / `nemotron-diar` | 8 / 4 | 30분 음성에서 wired +3.1 / +0.4 GiB |
+| `stt-server` (8090) | 8 | 상주. 29분 음성에서 가용 메모리 -5.1 GiB, wired +1.3 GiB (측정 구간에 일회성 CLI 실행 포함) |
 | `diarize` (pyannote, CPU) | 12 | 30분 음성에서 프로세스 RSS 피크 3.7 GiB |
 | `llama-other` | 200 | 그 밖의 llama-server, 미측정 보수값 |
 

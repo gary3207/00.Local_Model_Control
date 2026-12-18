@@ -235,6 +235,8 @@ def busy(argv):
                     or not isinstance(active, list) or any(type(n) is not int or n < 0 for n in prep)):
                 return "state unknown (Splash status unavailable)"
             return "generating" if active or any(prep) else None
+        if name == "stt_server.py":
+            return "transcribing" if _get(f"http://127.0.0.1:{_port(argv)}/status")["busy"] is not False else None
     except Exception as e:  # any failure (bad port, down, auth, odd JSON) means unknown: never stop on a guess
         return f"state unknown ({type(e).__name__})"
     return "one-shot job in progress"

@@ -25,12 +25,12 @@ Decisions are logged to `~/.hermes/local-ai/lmc.log`. Run with `/usr/bin/python3
 
 ## When memory is short (the user picks what to stop)
 
-Ports 8081 (Qwen4 on Splash) and 8082 (Qwen4 Heretic on llama.cpp) are resident by default. When another model is refused, Hermes shows the shortfall and the candidates, stops only the ones the user selects (several allowed), then retries. Nothing is stopped without the user's choice.
+Ports 8081 (Qwen4 on Splash), 8082 (Qwen4 Heretic on llama.cpp) and 8090 (Cohere Transcribe 2 STT) are resident by default. When another model is refused, Hermes shows the shortfall and the candidates, stops only the ones the user selects (several allowed), then retries. Nothing is stopped without the user's choice.
 
 - `lmc stop` only stops model processes (SIGTERM, waits up to 60 s) and refuses other PIDs.
 - It refuses a busy process (exit 75): llama-server is checked via `/slots`, Splash via `/status`. An unknown state also counts as busy, and one-shot jobs (mflux, STT, ...) are always refused. `--force` sends SIGTERM regardless; use it only when the user approved interrupting the work.
 - LTX (manual stop and the 20-minute idle stop) goes through the backend's `POST /api/system/shutdown-if-idle`. The backend checks running and queued generations, Assistant work and downloads (including IC-LoRA), closes admission for local and LAN requests, and only then exits. This endpoint is not in upstream LTX Desktop; apply [`patches/ltx-desktop-guarded-idle-shutdown.patch`](patches/ltx-desktop-guarded-idle-shutdown.patch) (applies to LTX Desktop `2ab055b`, Apache-2.0). Without it, `lmc stop` refuses LTX unless `--force` is given, and the idle stop never stops it.
-- Stopped resident servers do not restart by themselves (`KeepAlive` off). Restart with `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081) or `.../com.hermes.local-heretic` (8082); the restart is admitted by `lmc` too. While 8081 is down, jev-router's local delegation (`local-qwen4`) fails.
+- Stopped resident servers do not restart by themselves (`KeepAlive` off). Restart with `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081) `.../com.hermes.local-heretic` (8082) or `.../com.hermes.local-stt` (8090); the restart is admitted by `lmc` too. While 8081 is down, jev-router's local delegation (`local-qwen4`) fails.
 
 ## Files
 
@@ -47,9 +47,11 @@ Ports 8081 (Qwen4 on Splash) and 8082 (Qwen4 Heretic on llama.cpp) are resident 
 | `scripts/media-run.sh` | keeps the `media-busy` file that jev-router reads to avoid local delegation during LTX |
 | `scripts/ltx-idle-stop.sh` | LaunchAgent `com.hermes.ltx-idle-stop`, every 120 s: after 20 idle minutes asks the backend for a guarded shutdown |
 | `patches/` | LTX Desktop backend patch for the guarded shutdown |
-| `tests/test_lmc.py` | `/usr/bin/python3 -I -m unittest discover -s tests` (18 tests) |
+| `scripts/stt_server.py` | 8090 resident STT: one transcribe.cpp model (Python binding, `build-shared` dylib), one request at a time, `GET /status` busy flag for `lmc stop` (LaunchAgent `com.hermes.local-stt`, `lmc run stt-server`) |
+| `scripts/stt_client.py` | STT entry point for PLAUD and Hermes voice notes: uses 8090, else a one-shot `lmc run stt -- transcribe-cli`; prints transcribe-cli output |
+| `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (23 tests) |
 
-Callers on this Mac: the scripts above, the mflux shims, the `minimax-video` plugin (`lmc run ltx`), the PLAUD plugin's local STT (`stt`, `nemotron-diar`), and the STT/diarization skill instructions.
+Callers on this Mac: the scripts above, the mflux shims, the `minimax-video` plugin (`lmc run ltx`), the PLAUD plugin's local STT (`stt_client.py`, `nemotron-diar`), the Hermes voice-note STT command provider (`stt_client.py`), and the STT/diarization skill instructions.
 
 ## Reservations
 
@@ -65,6 +67,7 @@ Reservation = max(drop in kernel-available memory, rise in wired memory, the run
 | `qwen-image` / `qwen-edit` | 64 / 68 | MLX peak 56.8 / 58.8 GB at 1024² |
 | `z-image` / `fibo2-edit` / `ming` | 32 / 28 / 30 | MLX peak 25.8 / 17.9 GB; Ming wired +24.2 GiB |
 | `stt` / `nemotron-diar` | 8 / 4 | wired +3.1 / +0.4 GiB on 30 min of audio |
+| `stt-server` (8090) | 8 | resident; 29 min of audio: available memory -5.1 GiB, wired +1.3 GiB (window also held a one-shot CLI run) |
 | `diarize` (pyannote, CPU) | 12 | 30 min of audio: process RSS peak 3.7 GiB |
 | `llama-other` | 200 | any other llama-server; conservative, not measured |
 

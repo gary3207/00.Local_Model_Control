@@ -14,6 +14,7 @@
     "z-image":       {"reserve_gib": 32,  "match": {"exe": "mflux-generate-z-image"}},
     "fibo2-edit":    {"reserve_gib": 28,  "match": {"exe": "mflux-generate-fibo2-edit"}},
     "ming":          {"reserve_gib": 30,  "match": {"exe": "ming_mlx.generate"}},
+    "stt-server":    {"reserve_gib": 8,   "match": {"exe": "stt_server.py"}},
     "stt":           {"reserve_gib": 8,   "match": {"exe": "transcribe-cli", "arg": "cohere-transcribe"}},
     "nemotron-diar": {"reserve_gib": 4,   "match": {"exe": "transcribe-cli", "arg": "Nemotron-3-Diarization"}},
     "diarize":       {"reserve_gib": 12,  "match": {"exe": "diarize.py"}}
