@@ -2,7 +2,7 @@
 
 **English** · [한국어](README.ko.md)
 
-A pre-launch memory guard for local AI models on a Mac Studio (M5 Ultra, 512 GiB unified memory) used by [Hermes Agent](https://hermes-agent.nousresearch.com). Right before Hermes loads a local model (LLM, image, video, speech-to-text, speaker diarization), `lmc` checks memory reservations and starts the model only when they fit. It runs no daemon: each launch path calls it, it decides, then it `exec`s the model.
+A pre-launch memory guard for local AI models on a Mac Studio (M5 Ultra, 512 GiB unified memory) used by [Hermes Agent](https://hermes-agent.nousresearch.com). Right before Hermes loads a local model (LLM, image, video, speech-to-text, speaker diarization), `lmc` checks memory reservations and starts the model only when they fit. `lmc` itself runs no daemon: each launch path calls it, it decides, then it `exec`s the model. The only long-running helpers are the model servers themselves and `scripts/on_demand.py`, a small port holder that reserves nothing and starts its model through `lmc` on demand.
 
 ## How it works
 
@@ -28,9 +28,10 @@ Decisions are logged to `~/.hermes/local-ai/lmc.log`. Run with `/usr/bin/python3
 Ports 8081 (Qwen4 on Splash) and 8090 (Cohere Transcribe 2 STT) are resident by default. 8082 (Qwen4 Heretic on llama.cpp, used by ADT) starts on the first request and stops after 20 minutes with no request in flight (`scripts/on_demand.py`); a refused start returns HTTP 503 with lmc's reason. When another model is refused, Hermes shows the shortfall and the candidates, stops only the ones the user selects (several allowed), then retries. Nothing is stopped without the user's choice.
 
 - `lmc stop` only stops model processes (SIGTERM, waits up to 60 s) and refuses other PIDs.
-- It refuses a busy process (exit 75): llama-server is checked via `/slots`, Splash via `/status`. An unknown state also counts as busy, and one-shot jobs (mflux, STT, ...) are always refused. `--force` sends SIGTERM regardless; use it only when the user approved interrupting the work.
+- It refuses a busy process (exit 75): llama-server is checked via `/slots`, Splash via `/status`, the STT server via its `/status` busy flag. An unknown state also counts as busy, and one-shot jobs (mflux, one-shot `transcribe-cli`, ...) are always refused. `--force` sends SIGTERM regardless; use it only when the user approved interrupting the work.
 - LTX (manual stop and the 20-minute idle stop) goes through the backend's `POST /api/system/shutdown-if-idle`. The backend checks running and queued generations, Assistant work and downloads (including IC-LoRA), closes admission for local and LAN requests, and only then exits. This endpoint is not in upstream LTX Desktop; apply [`patches/ltx-desktop-guarded-idle-shutdown.patch`](patches/ltx-desktop-guarded-idle-shutdown.patch) (applies to LTX Desktop `2ab055b`, Apache-2.0). Without it, `lmc stop` refuses LTX unless `--force` is given, and the idle stop never stops it.
-- Stopped resident servers do not restart by themselves (`KeepAlive` off). Restart with `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081) `.../com.hermes.local-heretic` (8082) or `.../com.hermes.local-stt` (8090); the restart is admitted by `lmc` too. While 8081 is down, jev-router's local delegation (`local-qwen4`) fails.
+- Stopped resident servers do not restart by themselves (`KeepAlive` off). Restart with `launchctl kickstart gui/$(id -u)/com.hermes.local-qwen4` (8081) or `.../com.hermes.local-stt` (8090); the restart is admitted by `lmc` too. While 8081 is down, jev-router's local delegation (`local-qwen4`) fails. While 8090 is down, STT falls back to a one-shot `lmc run stt -- transcribe-cli` per file.
+- 8082 needs no restart: stopping its worker (`lmc stop`, shown on port 18082) only frees memory until the next request starts it again. `com.hermes.local-heretic` runs the port holder; `launchctl kickstart -k gui/$(id -u)/com.hermes.local-heretic` restarts it.
 
 ## Files
 
@@ -48,11 +49,11 @@ Ports 8081 (Qwen4 on Splash) and 8090 (Cohere Transcribe 2 STT) are resident by 
 | `scripts/media-run.sh` | keeps the `media-busy` file that jev-router reads to avoid local delegation during LTX |
 | `scripts/ltx-idle-stop.sh` | LaunchAgent `com.hermes.ltx-idle-stop`, every 120 s: after 20 idle minutes asks the backend for a guarded shutdown |
 | `patches/` | LTX Desktop backend patch for the guarded shutdown |
-| `scripts/stt_server.py` | 8090 resident STT: one transcribe.cpp model (Python binding, `build-shared` dylib), one request at a time, `GET /status` busy flag for `lmc stop` (LaunchAgent `com.hermes.local-stt`, `lmc run stt-server`) |
+| `scripts/stt_server.py` | 8090 resident STT: one transcribe.cpp model (Python binding, `build-shared` dylib), one request at a time, `GET /status` busy flag for `lmc stop` (LaunchAgent `com.hermes.local-stt`, `lmc run stt-server`). Needs the shared library: in transcribe.cpp, `cmake -B build-shared -DCMAKE_BUILD_TYPE=Release -DTRANSCRIBE_BUILD_SHARED=ON -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF && cmake --build build-shared -j` (leaves the CLI build in `build/` untouched) |
 | `scripts/stt_client.py` | STT entry point for PLAUD and Hermes voice notes: uses 8090, else a one-shot `lmc run stt -- transcribe-cli`; prints transcribe-cli output |
 | `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (27 tests) |
 
-Callers on this Mac: the scripts above, the mflux shims, the `minimax-video` plugin (`lmc run ltx`), the PLAUD plugin's local STT (`stt_client.py`, `nemotron-diar`), the Hermes voice-note STT command provider (`stt_client.py`), and the STT/diarization skill instructions.
+Callers on this Mac: the scripts above, the mflux shims, the `minimax-video` plugin (`lmc run ltx`), the PLAUD plugin's local STT (`stt_client.py`, `nemotron-diar`), the Hermes voice-note STT command provider (`stt.provider: cohere`: ffmpeg to 16 kHz mono WAV, then `stt_client.py -l ko -o {output_path}`), and the STT/diarization skill instructions.
 
 ## Reservations
 
@@ -72,12 +73,14 @@ Reservation = max(drop in kernel-available memory, rise in wired memory, the run
 | `diarize` (pyannote, CPU) | 12 | 30 min of audio: process RSS peak 3.7 GiB |
 | `llama-other` | 200 | any other llama-server; conservative, not measured |
 
-`cap_gib` 384, `min_free_gib` 32. Measured 2026-12-12 to 12-16.
+`cap_gib` 384, `min_free_gib` 32. Measured 2026-12-12 to 12-18.
 
 ## Limits
 
 - Only launches through the paths above are blocked before loading. A model started elsewhere (for example the LTX Desktop app from Finder) is counted at the next check, not prevented.
-- STT and diarization run by the agent are gated only because the skill tells it to use `lmc run`; nothing forces it. The PLAUD plugin path is enforced in code.
+- STT through PLAUD and Hermes voice notes always goes through `stt_client.py` (the resident server or `lmc run stt`). STT or diarization the agent runs by hand is gated only because the skill tells it to use `stt_client.py` or `lmc run`; nothing forces it.
+- 8082's first request after an idle stop waits for the model to load (about 2 s from a warm file cache; longer after a reboot). The port holder answers `/health` itself, so `/health` says nothing about the model. A worker it did not start (left over from an earlier port holder) is used but never idle-stopped; stop that one with `lmc stop`.
+- The STT server accepts a WAV path from any local process and reads it with its own user's permissions (127.0.0.1 only, no authentication); acceptable on a single-user Mac.
 - `lmc` does not watch memory after admission. A job that exceeds its reservation is not detected, and the LTX backend's memory per job (for example 2160p) is not limited by `lmc`. Re-measure with `lmc measure` when a model or its settings change.
 - Paths are absolute paths on this Mac.
 
