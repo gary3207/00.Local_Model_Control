@@ -25,7 +25,7 @@ lmc run <프로필> -- <명령...>
 
 ## 메모리가 부족할 때 (사용자가 내릴 모델 선택)
 
-8081(Splash의 Qwen4), 8082(llama.cpp의 Qwen4 Heretic), 8090(Cohere Transcribe 2 STT)은 기본으로 떠 있습니다. 다른 모델이 거부되면 Hermes는 부족량과 후보를 보여 주고, 사용자가 고른 것만(복수 선택 가능) 내린 뒤 다시 시도합니다. 사용자의 선택 없이 내리지 않습니다.
+8081(Splash의 Qwen4)과 8090(Cohere Transcribe 2 STT)은 기본으로 떠 있습니다. 8082(llama.cpp의 Qwen4 Heretic, ADT용)는 첫 요청 때 뜨고, 진행 중인 요청 없이 20분이 지나면 내려갑니다(`scripts/on_demand.py`). 기동이 거부되면 HTTP 503과 lmc의 이유를 돌려줍니다. 다른 모델이 거부되면 Hermes는 부족량과 후보를 보여 주고, 사용자가 고른 것만(복수 선택 가능) 내린 뒤 다시 시도합니다. 사용자의 선택 없이 내리지 않습니다.
 
 - `lmc stop`은 모델 프로세스만 종료합니다(SIGTERM, 최대 60초 대기). 모델이 아닌 PID는 거부합니다.
 - 사용 중이면 거부합니다(exit 75). llama-server는 `/slots`, Splash는 `/status`로 확인하고, 상태를 알 수 없으면 사용 중으로 봅니다. 일회성 작업(mflux, STT 등)은 항상 거부합니다. `--force`는 상태와 관계없이 SIGTERM을 보내므로, 사용자가 작업 중단을 승인했을 때만 씁니다.
@@ -41,7 +41,8 @@ lmc run <프로필> -- <명령...>
 | `shims/` | Hermes mflux 이미지 플러그인용 실행 진입점 (`image_gen.mflux.bin_dir`, `ming_python`) |
 | `scripts/serve-qwen4.sh` | 8081 진입점 (LaunchAgent `com.hermes.local-qwen4`), `serve-splash.sh` 실행. `--llama-cpp`는 llama.cpp로 수동 복구할 때 사용 |
 | `scripts/serve-splash.sh` | 8081 Splash 1.8.1, DFlash2 드래프트, 한국어 PEFT LoRA, 컨텍스트 1,000,000토큰, `lmc run splash-qwen4` |
-| `scripts/serve-heretic.sh` | 8082 llama.cpp Qwen4 Heretic, 이미지·영상 입력 (LaunchAgent `com.hermes.local-heretic`), `lmc run heretic-qwen4` |
+| `scripts/serve-heretic.sh` | 8082 llama.cpp Qwen4 Heretic, 이미지·영상 입력 (LaunchAgent `com.hermes.local-heretic`). 8082에는 `on_demand.py`가 뜨고, 요청 시 `serve-heretic.sh worker`(`lmc run heretic-qwen4`, 내부 18082)를 띄움 |
+| `scripts/on_demand.py` | 포트를 잡고 첫 요청에 워커 기동(동시 요청도 1회), 진행 중 요청이 없고 `/slots` 유휴로 `--idle`초 지나면 종료. `/health`로는 깨우지 않음 |
 | `scripts/llm-switch.sh` | 8081 llama.cpp 모델 교체, 실패 시 복원 (llama.cpp 경로 전용) |
 | `scripts/ltx-backend.sh` | LTX 백엔드 start/status/stop (`media-run.sh` → `lmc run ltx`, 종료는 `lmc stop`) |
 | `scripts/media-run.sh` | LTX 실행 중 jev-router가 로컬 위임을 피하도록 `media-busy` 파일 관리 |
@@ -49,7 +50,7 @@ lmc run <프로필> -- <명령...>
 | `patches/` | 안전 종료용 LTX Desktop 백엔드 패치 |
 | `scripts/stt_server.py` | 8090 상주 STT. transcribe.cpp 모델 하나를 올려 두고(Python 바인딩, `build-shared` dylib) 요청을 한 건씩 처리. `GET /status`의 busy로 `lmc stop`이 작업 중 종료를 거부 (LaunchAgent `com.hermes.local-stt`, `lmc run stt-server`) |
 | `scripts/stt_client.py` | PLAUD·Hermes 음성 메시지의 STT 진입점. 8090을 쓰고, 꺼져 있으면 일회성 `lmc run stt -- transcribe-cli`. 출력은 transcribe-cli 형식 |
-| `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (23개) |
+| `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (27개) |
 
 이 Mac의 호출 경로: 위 스크립트, mflux shim, `minimax-video` 플러그인(`lmc run ltx`), PLAUD 플러그인의 로컬 STT(`stt_client.py`, `nemotron-diar`), Hermes 음성 메시지 STT 명령 공급자(`stt_client.py`), STT·화자분리 스킬 지시.
 

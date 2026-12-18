@@ -25,7 +25,7 @@ Decisions are logged to `~/.hermes/local-ai/lmc.log`. Run with `/usr/bin/python3
 
 ## When memory is short (the user picks what to stop)
 
-Ports 8081 (Qwen4 on Splash), 8082 (Qwen4 Heretic on llama.cpp) and 8090 (Cohere Transcribe 2 STT) are resident by default. When another model is refused, Hermes shows the shortfall and the candidates, stops only the ones the user selects (several allowed), then retries. Nothing is stopped without the user's choice.
+Ports 8081 (Qwen4 on Splash) and 8090 (Cohere Transcribe 2 STT) are resident by default. 8082 (Qwen4 Heretic on llama.cpp, used by ADT) starts on the first request and stops after 20 minutes with no request in flight (`scripts/on_demand.py`); a refused start returns HTTP 503 with lmc's reason. When another model is refused, Hermes shows the shortfall and the candidates, stops only the ones the user selects (several allowed), then retries. Nothing is stopped without the user's choice.
 
 - `lmc stop` only stops model processes (SIGTERM, waits up to 60 s) and refuses other PIDs.
 - It refuses a busy process (exit 75): llama-server is checked via `/slots`, Splash via `/status`. An unknown state also counts as busy, and one-shot jobs (mflux, STT, ...) are always refused. `--force` sends SIGTERM regardless; use it only when the user approved interrupting the work.
@@ -41,7 +41,8 @@ Ports 8081 (Qwen4 on Splash), 8082 (Qwen4 Heretic on llama.cpp) and 8090 (Cohere
 | `shims/` | entry points for the Hermes mflux image plugin (`image_gen.mflux.bin_dir`, `ming_python`) |
 | `scripts/serve-qwen4.sh` | 8081 entry point (LaunchAgent `com.hermes.local-qwen4`); runs `serve-splash.sh`. `--llama-cpp` is the manual fallback to llama.cpp |
 | `scripts/serve-splash.sh` | Splash 1.8.1 on 8081, DFlash2 draft, Korean PEFT LoRA, 1,000,000-token context, `lmc run splash-qwen4` |
-| `scripts/serve-heretic.sh` | 8082 Qwen4 Heretic on llama.cpp with image/video input (LaunchAgent `com.hermes.local-heretic`), `lmc run heretic-qwen4` |
+| `scripts/serve-heretic.sh` | 8082 Qwen4 Heretic on llama.cpp with image/video input (LaunchAgent `com.hermes.local-heretic`): runs `on_demand.py` on 8082, which starts `serve-heretic.sh worker` (`lmc run heretic-qwen4`, internal port 18082) on demand |
+| `scripts/on_demand.py` | Holds a port, starts the worker on the first request (one start for concurrent requests), stops it after `--idle` seconds with nothing in flight and `/slots` idle; `/health` does not wake it |
 | `scripts/llm-switch.sh` | swap the llama.cpp model on 8081 with restore on failure (llama.cpp path only) |
 | `scripts/ltx-backend.sh` | LTX backend start/status/stop (`media-run.sh` → `lmc run ltx`; stop via `lmc stop`) |
 | `scripts/media-run.sh` | keeps the `media-busy` file that jev-router reads to avoid local delegation during LTX |
@@ -49,7 +50,7 @@ Ports 8081 (Qwen4 on Splash), 8082 (Qwen4 Heretic on llama.cpp) and 8090 (Cohere
 | `patches/` | LTX Desktop backend patch for the guarded shutdown |
 | `scripts/stt_server.py` | 8090 resident STT: one transcribe.cpp model (Python binding, `build-shared` dylib), one request at a time, `GET /status` busy flag for `lmc stop` (LaunchAgent `com.hermes.local-stt`, `lmc run stt-server`) |
 | `scripts/stt_client.py` | STT entry point for PLAUD and Hermes voice notes: uses 8090, else a one-shot `lmc run stt -- transcribe-cli`; prints transcribe-cli output |
-| `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (23 tests) |
+| `tests/` | `/usr/bin/python3 -I -m unittest discover -s tests` (27 tests) |
 
 Callers on this Mac: the scripts above, the mflux shims, the `minimax-video` plugin (`lmc run ltx`), the PLAUD plugin's local STT (`stt_client.py`, `nemotron-diar`), the Hermes voice-note STT command provider (`stt_client.py`), and the STT/diarization skill instructions.
 
